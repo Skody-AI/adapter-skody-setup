@@ -1,19 +1,25 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
+import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
 
 const executable = process.env.SETUP_TEST_EXE;
+const directory = resolve(".agent/temp/cli-test");
+await mkdir(directory, { recursive: true });
+
 function cli(args: string[]) {
-  return spawnSync(
+  const result = spawnSync(
     executable ?? process.execPath,
     executable ? args : [resolve("dist/adapter-skody-setup.mjs"), ...args],
     {
-      cwd: resolve(".agent/temp"),
+      cwd: directory,
       encoding: "utf8",
       timeout: 10_000,
     }
   );
+  assert.ifError(result.error);
+  return result;
 }
 
 test("help works away from a checkout without root or configuration", () => {
