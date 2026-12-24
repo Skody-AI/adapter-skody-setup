@@ -46,7 +46,10 @@ if (values.help) {
     { spaces: 2 }
   );
   await $({ stdio: "inherit" })`${process.execPath} --build-sea ${config}`;
+  // Do not inherit writable/executable modes from the build machine's Node distribution.
+  await fs.chmod(output, 0o755);
   await fs.copyFile(license, join(root, "dist/NODE_LICENSE.txt"));
+  await fs.chmod(join(root, "dist/NODE_LICENSE.txt"), 0o644);
   await $({ stdio: "inherit" })`${output} --help`;
   await $({ stdio: "inherit" })`${output} --version`;
   console.log(chalk.green(`Built and checked ${output}`));
