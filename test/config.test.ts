@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { apiKey, imageName, parseConfig, readEnv, tenantOrigin, validateConfig } from "../src/config.ts";
+import { promptConfig } from "../src/prompt.ts";
+import { loadTemplates } from "../src/templates.ts";
+
+const example = JSON.parse((await loadTemplates())["adapter.config.example.json"]);
+
+test("import retains VPN and customer extension fields", () => {
+  const input = { ...example, VPN: { provider: "host-managed" }, CUSTOM: { enabled: true } };
+  assert.deepEqual(parseConfig(JSON.stringify(input)), input);
+});
+
+test("rejects malformed runner settings without printing the supplied secret", () => {
+  assert.throws(
+    () => parseConfig('{"password":"do-not-log"'),
+    (error: Error) => !error.message.includes("do-not-log")
+  );
+  for (const alter of [
+    (value: any) => (value.version = 2),
+    (value: any) => (value.IANA_TIMEZONE = "not/a/timezone"),
+    (value: any) => (value.ERP_CONNECTION.port = 65536),
+    (value: any) => (value.ERP_CONNECTION.auth.type = "sql-password"),
+    (value: any) => (value.ERP_CONNECTION.auth.password = "do-not-log\ninvalid"),
+    (value: any) => (value.ERP_CONNECTION.encrypt = "false"),
+  ]) {
+    const input = structuredClone(example);
+    alter(input);
+    assert.throws(
+      () => validateConfig(input),
+      (error: Error) => !error.message.includes("do-not-log")
+    );
+  }
+});
+
+test("only literal, supported values reach the shell-sourced .env", () => {
+  assert.equal(tenantOrigin("https://tenant.example.com/"), "https://tenant.example.com");
+  for (const url of [
+    "http://tenant.example.com",
+    "https://user:pass@tenant.example.com",
+    "https://tenant.example.com/path",
+    "https://tenant.example.com?token=secret",
+  ]) {
+    assert.throws(() => tenantOrigin(url));
+  }
+  for (const image of ["-image", "image;touch file", "image$(id)", "image\nmalicious"])
+    assert.throws(() => imageName(image));
+  assert.equal(imageName("registry.example/adapter:sha-abcdef"), "registry.example/adapter:sha-abcdef");
+  assert.throws(() => apiKey("one two"));
+  const env = "ADAPTER_IMAGE=runner:local\nSKODY_URL=https://tenant.example.com\nRUNNER_RETENTION_DAYS=7\n";
+  assert.equal(readEnv(env).RUNNER_RETENTION_DAYS, "7");
+  for (const extra of [
+    "ADAPTER_IMAGE=other",
+    "OTHER=$(touch file)",
+    "RUNNER_TIMEOUT_SECONDS=0",
+    "RUNNER_TIMEOUT_SECONDS=999999999",
+  ]) {
+    assert.throws(() => readEnv(env + extra));
+  }
+});
+
+test("interactive SQL configuration hides the password and keeps TLS verification enabled", async () => {
+  const answers = ["America/New_York", "sql.local", "1433", "Production", "CUSTOMER", "reader", "secret-value"];
+  const hidden: string[] = [];
+  const config = validateConfig(
+    await promptConfig(async (label, _fallback, secret) => {
+      if (secret) hidden.push(label);
+      return answers.shift()!;
+    })
+  );
+  assert.deepEqual(hidden, ["SQL password (hidden)"]);
+  assert.equal(config.ERP_CONNECTION.encrypt, true);
+  assert.equal(config.ERP_CONNECTION.trustServerCertificate, undefined);
+  assert.equal(config.ERP_CONNECTION.auth.password, "secret-value");
+});

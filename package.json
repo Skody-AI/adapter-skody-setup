@@ -1,0 +1,29 @@
+{
+  "name": "adapter-skody-setup",
+  "private": true,
+  "description": "Prepare an Ubuntu host for the Skody canonical adapter",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "dev": "node src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write src scripts test README.md package.json tsconfig.json .prettierrc.json .github/workflows/build.yml",
+    "format:check": "prettier --check src scripts test README.md package.json tsconfig.json .prettierrc.json .github/workflows/build.yml",
+    "test": "npm run typecheck && npm run build && node --test test/*.test.ts",
+    "build": "node scripts/build.ts",
+    "build:exe": "node scripts/build-exe.ts",
+    "sync-templates": "node scripts/sync-templates.ts"
+  },
+  "dependencies": {
+    "zx": "8.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.17.1",
+    "esbuild": "0.27.3",
+    "prettier": "3.10.3",
+    "typescript": "5.9.2"
+  }
+}

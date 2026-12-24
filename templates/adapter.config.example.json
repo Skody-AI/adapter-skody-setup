@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "IANA_TIMEZONE": "America/New_York",
+  "ERP_CONNECTION": {
+    "provider": "jobboss-sqlserver",
+    "server": "sql.example.invalid",
+    "port": 1433,
+    "database": "Production",
+    "auth": {
+      "type": "windows-credentials",
+      "domain": "CUSTOMER",
+      "username": "skody-reader",
+      "password": "REPLACE_WITH_SQL_PASSWORD"
+    },
+    "encrypt": true
+  }
+}

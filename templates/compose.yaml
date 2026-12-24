@@ -1,0 +1,46 @@
+name: skody-adapter
+services:
+  adapter:
+    image: ${ADAPTER_IMAGE:?Set ADAPTER_IMAGE to the supplied Azure Government ACR release tag}
+    pull_policy: never
+    # TODO: Enable after the separate ACR setup.
+    # pull_policy: always
+    # Run once per invocation; cron owns the schedule.
+    init: true
+    restart: "no"
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      SKODY_URL: ${SKODY_URL:?Set the supplied HTTPS tenant origin}
+      SKODY_API_KEY_FILE: /run/secrets/skody-api-key
+      RUNNER_DATA_DIR: /data
+      RUNNER_EXECUTION_ID: ${RUNNER_EXECUTION_ID:-}
+      RUNNER_RETENTION_DAYS: ${RUNNER_RETENTION_DAYS:-7}
+      RUNNER_TIMEOUT_SECONDS: ${RUNNER_TIMEOUT_SECONDS:-3600}
+    volumes:
+      - type: bind
+        source: ./config
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+      # Diagnostics and snapshot artifacts survive removal of the one-shot container.
+      - type: bind
+        source: ./data
+        target: /data
+        bind:
+          create_host_path: false
+    secrets:
+      - source: skody_api_key
+        target: skody-api-key
+    stop_grace_period: 30s
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"
+secrets:
+  skody_api_key:
+    file: ./secrets/skody-api-key

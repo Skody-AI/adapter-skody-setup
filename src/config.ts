@@ -1,0 +1,111 @@
+export interface AdapterConfig {
+  version: 1;
+  IANA_TIMEZONE: string;
+  ERP_CONNECTION: {
+    provider: "jobboss-sqlserver";
+    server: string;
+    port: number;
+    database: string;
+    auth: { type: "windows-credentials"; domain: string; username: string; password: string };
+    encrypt?: boolean;
+    trustServerCertificate?: boolean;
+  };
+  [key: string]: unknown;
+}
+
+function object(value: unknown, field: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${field} must be an object.`);
+  return value as Record<string, unknown>;
+}
+
+export function text(value: unknown, field: string, allowEmpty = false): string {
+  if (typeof value !== "string" || (!allowEmpty && !value.trim()) || /[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error(`${field} must be a valid string.`);
+  }
+  return value;
+}
+
+/** Validate the runner's public config contract without discarding VPN or extension fields. */
+export function validateConfig(value: unknown): AdapterConfig {
+  const config = object(value, "Config");
+  if (config.version !== 1) throw new Error("adapter.config.json must declare version 1.");
+  const erp = object(config.ERP_CONNECTION, "ERP_CONNECTION");
+  if (erp.provider !== "jobboss-sqlserver") throw new Error("ERP_CONNECTION.provider must be jobboss-sqlserver.");
+  for (const field of ["server", "database"]) text(erp[field], `ERP_CONNECTION.${field}`);
+  if (!Number.isInteger(erp.port) || Number(erp.port) < 1 || Number(erp.port) > 65535) {
+    throw new Error("SQL port must be an integer between 1 and 65535.");
+  }
+  for (const field of ["encrypt", "trustServerCertificate"]) {
+    if (erp[field] !== undefined && typeof erp[field] !== "boolean")
+      throw new Error(`ERP_CONNECTION.${field} must be boolean.`);
+  }
+  const auth = object(erp.auth, "ERP_CONNECTION.auth");
+  if (auth.type !== "windows-credentials") throw new Error("ERP_CONNECTION.auth.type must be windows-credentials.");
+  text(auth.domain, "SQL domain", true);
+  text(auth.username, "SQL username");
+  text(auth.password, "SQL password");
+  const zone = text(config.IANA_TIMEZONE, "IANA_TIMEZONE");
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: zone });
+  } catch {
+    throw new Error("IANA_TIMEZONE must be a valid IANA timezone.");
+  }
+  return config as unknown as AdapterConfig;
+}
+
+export function parseConfig(contents: string): AdapterConfig {
+  let value: unknown;
+  try {
+    value = JSON.parse(contents);
+  } catch {
+    throw new Error("adapter.config.json must contain valid JSON.");
+  }
+  return validateConfig(value);
+}
+
+export function tenantOrigin(value: string): string {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash)
+      throw new Error();
+    // These characters are also safe in the launcher's shell-sourced .env file.
+    if (!/^https:\/\/[A-Za-z0-9.-]+(:[0-9]+)?$/.test(url.origin)) throw new Error();
+    return url.origin;
+  } catch {
+    throw new Error("Skody URL must be an HTTPS tenant origin without a path or credentials.");
+  }
+}
+
+export function imageName(value: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/.test(value))
+    throw new Error("Image must be a Docker image reference without shell expressions.");
+  return value;
+}
+
+export function apiKey(value: string): string {
+  const key = value.trim();
+  if (!key || /\s|[\x00-\x1f\x7f]/.test(key)) throw new Error("The API-key file must contain one key.");
+  return key;
+}
+
+export function readEnv(contents: string): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const line of contents.split(/\r?\n/)) {
+    if (!line.trim() || line.trimStart().startsWith("#")) continue;
+    const match = /^(ADAPTER_IMAGE|SKODY_URL|RUNNER_TIMEOUT_SECONDS|RUNNER_RETENTION_DAYS)=([^\s'"`$\\;|&<>]+)$/.exec(
+      line
+    );
+    if (!match || values[match[1]] !== undefined)
+      throw new Error("Existing .env must use unique, literal runner KEY=value assignments.");
+    values[match[1]] = match[2];
+  }
+  imageName(values.ADAPTER_IMAGE ?? "");
+  tenantOrigin(values.SKODY_URL ?? "");
+  for (const key of ["RUNNER_TIMEOUT_SECONDS", "RUNNER_RETENTION_DAYS"]) {
+    if (values[key] === undefined) continue;
+    const value = Number(values[key]);
+    if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483)
+      throw new Error(`${key} must be a positive integer within the runner's supported range.`);
+  }
+  return values;
+}

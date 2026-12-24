@@ -1,0 +1,52 @@
+name: Publish Linux setup
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm test
+      - run: npm run build:exe
+      - name: Test the executable
+        run: SETUP_TEST_EXE="$PWD/dist/adapter-skody-setup-linux-x64" node --test test/cli.test.ts
+      - name: Package the executable and license notices
+        run: |
+          tar -czf dist/adapter-skody-setup-linux-x64.tar.gz README.md LICENSE -C dist adapter-skody-setup-linux-x64 THIRD_PARTY_NOTICES.txt NODE_LICENSE.txt
+          cd dist
+          sha256sum adapter-skody-setup-linux-x64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adapter-skody-setup-${{ github.sha }}
+          path: |
+            dist/adapter-skody-setup-linux-x64.tar.gz
+            dist/SHA256SUMS
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: adapter-skody-setup-${{ github.sha }}
+          path: dist
+      - name: Publish the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REVISION: ${{ github.sha }}
+        run: |
+          gh release create "sha-$REVISION" dist/adapter-skody-setup-linux-x64.tar.gz dist/SHA256SUMS --target "$REVISION" --title "Linux setup ${REVISION:0:12}" --notes "Standalone Linux setup built from commit $REVISION. Includes Node; no Node installation is required on the customer host."

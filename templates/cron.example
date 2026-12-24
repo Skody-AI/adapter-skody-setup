@@ -1,0 +1,3 @@
+# Example daily snapshot at 01:00 in the VM's configured timezone.
+# Choose the actual schedule with the customer based on ERP load and freshness.
+0 1 * * * root /opt/skody-adapter/run.sh

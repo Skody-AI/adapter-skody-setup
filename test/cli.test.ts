@@ -1,0 +1,44 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
+
+const executable = process.env.SETUP_TEST_EXE;
+function cli(args: string[]) {
+  return spawnSync(
+    executable ?? process.execPath,
+    executable ? args : [resolve("dist/adapter-skody-setup.mjs"), ...args],
+    {
+      cwd: resolve(".agent/temp"),
+      encoding: "utf8",
+      timeout: 10_000,
+    }
+  );
+}
+
+test("help works away from a checkout without root or configuration", () => {
+  const result = cli(["--help"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Ubuntu Server 24.04/);
+  assert.match(result.stdout, /--api-key-file/);
+});
+
+test("version reports Git identity and date without a manual version number", () => {
+  const result = cli(["--version"]);
+  assert.equal(result.status, 0, result.stderr);
+  const identity = JSON.parse(result.stdout);
+  assert.ok(identity.revision);
+  assert.ok(Number.isFinite(Date.parse(identity.builtAt)));
+});
+
+test("rejects unexpected flags before touching the host", () => {
+  const result = cli(["--unknown-flag"]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Unknown option/);
+});
+
+test("non-root setup stops before any install or prompts", { skip: process.getuid?.() === 0 }, () => {
+  const result = cli(["--yes"]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /sudo|Ubuntu Server/);
+});
