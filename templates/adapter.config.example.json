@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "ERP_SCHEMA": "jobboss",
   "IANA_TIMEZONE": "America/New_York",
   "ERP_CONNECTION": {
     "provider": "jobboss-sqlserver",

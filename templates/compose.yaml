@@ -2,13 +2,11 @@ name: skody-adapter
 services:
   adapter:
     image: ${ADAPTER_IMAGE:?Set ADAPTER_IMAGE to the supplied Azure Government ACR release tag}
-    pull_policy: never
-    # TODO: Enable after the separate ACR setup.
-    # pull_policy: always
     # Run once per invocation; cron owns the schedule.
     init: true
     restart: "no"
-    user: "1000:1000"
+    # Setup records the host service account's identity so all run files have one owner.
+    user: "${RUNNER_UID:?Run setup to configure the service account}:${RUNNER_GID:?Run setup to configure the service account}"
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

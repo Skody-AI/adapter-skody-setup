@@ -1,8 +1,13 @@
 import { constants } from "node:fs";
-import { lstat, mkdir, open, chmod, chown } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, open, chmod, chown, copyFile, mkdtemp, rename, rm } from "node:fs/promises";
+import { join, resolve } from "node:path";
 
 export const deploymentDirectory = "/opt/skody-adapter";
+
+export interface FileOwner {
+  uid: number;
+  gid: number;
+}
 
 async function inspect(path: string) {
   try {
@@ -25,11 +30,33 @@ export async function preflightDirectory(directory: string): Promise<void> {
     "secrets/skody-api-key",
     "compose.yaml",
     "run.sh",
+    "adapter-skody-setup",
     "cron.example",
+    ".docker/config.json",
   ]) {
     const info = await inspect(join(directory, name));
     if (info && (!info.isFile() || info.nlink !== 1))
       throw new Error(`Expected a regular file without links: ${join(directory, name)}`);
+  }
+}
+
+/** Atomically install this executable; an active invocation keeps its original binary. */
+export async function installExecutable(source: string, directory: string, owner: FileOwner): Promise<void> {
+  const target = join(directory, "adapter-skody-setup");
+  if (resolve(source) === resolve(target)) {
+    await chmod(target, 0o755);
+    await chown(target, owner.uid, owner.gid);
+    return;
+  }
+  const temporary = await mkdtemp(join(directory, ".setup-"));
+  try {
+    const candidate = join(temporary, "adapter-skody-setup");
+    await copyFile(source, candidate, constants.COPYFILE_EXCL);
+    await chmod(candidate, 0o755);
+    await chown(candidate, owner.uid, owner.gid);
+    await rename(candidate, target);
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
   }
 }
 
@@ -50,23 +77,29 @@ export async function readExisting(path: string): Promise<string | undefined> {
   }
 }
 
-export async function prepareDirectories(directory: string, containerUid = 1000, rootUid = 0): Promise<void> {
+export async function prepareDirectories(directory: string, account: FileOwner, root: FileOwner): Promise<void> {
   for (const [name, mode, owner] of [
-    ["", 0o755, rootUid],
-    [".docker", 0o700, rootUid],
-    ["config", 0o700, containerUid],
-    ["secrets", 0o700, containerUid],
-    ["data", 0o700, containerUid],
+    ["", 0o755, root],
+    [".docker", 0o700, account],
+    ["config", 0o700, account],
+    ["secrets", 0o700, account],
+    ["data", 0o700, account],
   ] as const) {
     const path = join(directory, name);
     await mkdir(path, { mode, recursive: true });
     await chmod(path, mode);
-    await chown(path, owner, owner);
+    await chown(path, owner.uid, owner.gid);
   }
 }
 
-/** Create missing files only. Existing contents survive reruns; permissions are repaired. */
-export async function installFile(path: string, contents: string, mode: number, owner: number): Promise<boolean> {
+/** Preserve existing contents unless explicitly replacing setup-managed settings. */
+export async function installFile(
+  path: string,
+  contents: string,
+  mode: number,
+  owner: FileOwner,
+  replaceExisting = false
+): Promise<boolean> {
   let created = true;
   let file;
   try {
@@ -74,14 +107,17 @@ export async function installFile(path: string, contents: string, mode: number, 
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     created = false;
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    file = await open(path, (replaceExisting ? constants.O_RDWR : constants.O_RDONLY) | constants.O_NOFOLLOW);
   }
   try {
     const info = await file.stat();
     if (!info.isFile() || info.nlink !== 1) throw new Error(`Expected a regular file without links: ${path}`);
     await file.chmod(mode);
-    await file.chown(owner, owner);
-    if (created) await file.writeFile(contents, "utf8");
+    await file.chown(owner.uid, owner.gid);
+    if (created || replaceExisting) {
+      await file.truncate(0);
+      await file.writeFile(contents, "utf8");
+    }
   } finally {
     await file.close();
   }

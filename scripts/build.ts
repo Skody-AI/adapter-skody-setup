@@ -2,6 +2,7 @@ import { build } from "esbuild";
 import { $, chalk, fs } from "zx";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { templateNames } from "../src/templates.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const revision = await $({ cwd: root, quiet: true, nothrow: true })`git rev-parse HEAD`;
@@ -13,12 +14,7 @@ const identity = {
   builtAt: new Date().toISOString(),
 };
 const templates = Object.fromEntries(
-  await Promise.all(
-    ["compose.yaml", "run.sh", "cron.example", "adapter.config.example.json", ".env.example"].map(async (name) => [
-      name,
-      await fs.readFile(join(root, "templates", name), "utf8"),
-    ])
-  )
+  await Promise.all(templateNames.map(async (name) => [name, await fs.readFile(join(root, "templates", name), "utf8")]))
 );
 const output = join(root, "dist", "adapter-skody-setup.mjs");
 await fs.ensureDir(dirname(output));

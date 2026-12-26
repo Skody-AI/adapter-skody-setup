@@ -27,17 +27,25 @@ test("zx preserves literal arguments and confines Docker commands to the local d
   assert.equal(env.stdout.trim(), "unix:///var/run/docker.sock");
   const override = await run(["printenv", "ADAPTER_IMAGE"], { env: { ADAPTER_IMAGE: "wrong-image" } });
   assert.equal(override.code, 1);
+  const input = await run(["cat"], { input: "literal secret $(never-execute)\n" });
+  assert.equal(input.stdout, "literal secret $(never-execute)\n");
+  const policy = await run(["printenv", "RUNNER_PULL_POLICY"], { env: { RUNNER_PULL_POLICY: "never" } });
+  assert.equal(policy.code, 1);
+  for (const name of ["RUNNER_UID", "RUNNER_GID"]) {
+    const identity = await run(["printenv", name], { env: { [name]: "0" } });
+    assert.equal(identity.code, 1);
+  }
 });
 
 test("fresh host plans official Docker and launcher prerequisites", async () => {
   const plan = await inspectHost(host([]));
   assert.equal(plan.dockerRepository, true);
-  for (const name of ["docker-ce", "docker-compose-plugin", "jq", "curl", "cron", "util-linux"])
+  for (const name of ["docker-ce", "docker-compose-plugin", "curl", "cron", "util-linux"])
     assert.ok(plan.packages.includes(name));
 });
 
 test("working Docker and Compose are reused without package changes", async () => {
-  const plan = await inspectHost(host(["ca-certificates", "curl", "jq", "cron", "util-linux"], true, true));
+  const plan = await inspectHost(host(["ca-certificates", "curl", "cron", "util-linux"], true, true));
   assert.deepEqual(plan.packages, []);
   assert.equal(plan.dockerRepository, false);
 });

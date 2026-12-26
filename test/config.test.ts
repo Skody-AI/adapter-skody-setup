@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { apiKey, imageName, parseConfig, readEnv, tenantOrigin, validateConfig } from "../src/config.ts";
+import {
+  apiKey,
+  imageName,
+  parseConfig,
+  pullPolicy,
+  readEnv,
+  registryHost,
+  tenantOrigin,
+  validateConfig,
+} from "../src/config.ts";
 import { promptConfig } from "../src/prompt.ts";
 import { loadTemplates } from "../src/templates.ts";
 
@@ -33,7 +42,7 @@ test("rejects malformed runner settings without printing the supplied secret", (
   }
 });
 
-test("only literal, supported values reach the shell-sourced .env", () => {
+test("only literal, supported values reach the deployment .env", () => {
   assert.equal(tenantOrigin("https://tenant.example.com/"), "https://tenant.example.com");
   for (const url of [
     "http://tenant.example.com",
@@ -54,9 +63,20 @@ test("only literal, supported values reach the shell-sourced .env", () => {
     "OTHER=$(touch file)",
     "RUNNER_TIMEOUT_SECONDS=0",
     "RUNNER_TIMEOUT_SECONDS=999999999",
+    "RUNNER_PULL_POLICY=missing",
   ]) {
     assert.throws(() => readEnv(env + extra));
   }
+});
+
+test("pull policy requires an explicit registry for remote images", () => {
+  assert.equal(pullPolicy("always"), "always");
+  assert.equal(pullPolicy("never"), "never");
+  assert.throws(() => pullPolicy("sometimes"));
+  assert.equal(registryHost("registry.azurecr.us/canonical/runner:stable"), "registry.azurecr.us");
+  assert.equal(registryHost("registry.azurecr.us/canonical/runner@sha256:abc"), "registry.azurecr.us");
+  for (const image of ["runner:local", "team/runner:latest", "user:secret@host/runner", "registry.azurecr.us/"])
+    assert.throws(() => registryHost(image));
 });
 
 test("interactive SQL configuration hides the password and keeps TLS verification enabled", async () => {

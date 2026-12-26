@@ -7,7 +7,7 @@ export interface CommandResult {
 }
 export type Run = (
   args: string[],
-  options?: { inherit?: boolean; cwd?: string; env?: NodeJS.ProcessEnv }
+  options?: { inherit?: boolean; cwd?: string; env?: NodeJS.ProcessEnv; input?: string }
 ) => Promise<CommandResult>;
 
 /** Commands are argument arrays. No configuration or credentials are evaluated by a shell. */
@@ -28,6 +28,9 @@ export const run: Run = async (args, options = {}) => {
     "RUNNER_TIMEOUT_SECONDS",
     "RUNNER_RETENTION_DAYS",
     "RUNNER_EXECUTION_ID",
+    "RUNNER_PULL_POLICY",
+    "RUNNER_UID",
+    "RUNNER_GID",
   ])
     delete env[key];
   const result = await $({
@@ -35,6 +38,7 @@ export const run: Run = async (args, options = {}) => {
     nothrow: true,
     env,
     cwd: options.cwd,
+    input: options.input,
     ...(options.inherit ? { stdio: "inherit" as const } : {}),
   })`${args}`;
   return { code: result.exitCode ?? 1, stdout: result.stdout };
@@ -61,7 +65,7 @@ export function validatePlatform(platform: string, release: string): void {
 export async function checkPlatform(): Promise<void> {
   validatePlatform(process.platform, await readFile("/etc/os-release", "utf8"));
   if (process.getuid?.() !== 0)
-    throw new Error("Run setup with sudo to install packages, enable services, and set file ownership.");
+    throw new Error("Run setup with sudo to inspect private deployment files or apply installation changes.");
   try {
     await stat("/run/systemd/system");
   } catch {
@@ -75,7 +79,7 @@ export interface InstallPlan {
   architecture: string;
 }
 
-const utilities = ["ca-certificates", "curl", "jq", "util-linux", "cron"];
+const utilities = ["ca-certificates", "curl", "util-linux", "cron"];
 const conflicts = [
   "docker.io",
   "docker-compose",

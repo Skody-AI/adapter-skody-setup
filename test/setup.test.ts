@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setup } from "../src/setup.ts";
 import type { Options } from "../src/setup.ts";
@@ -11,56 +11,115 @@ const temporary = resolve(".agent/temp/tests");
 await mkdir(temporary, { recursive: true });
 const templates = await loadTemplates();
 
+function remoteOptions(f: Awaited<ReturnType<typeof fixture>>): Options {
+  return { ...f.options, pullPolicy: "always", registryUsername: "install-01", registryPasswordFile: f.password };
+}
+
 async function fixture() {
   const root = await mkdtemp(join(temporary, "setup-"));
   const directory = join(root, "deployment");
   const source = join(root, "input.json");
   const key = join(root, "key");
+  const password = join(root, "registry-password");
+  const executable = join(root, "setup-executable");
+  await writeFile(executable, "fixture executable", { mode: 0o755 });
   const config = JSON.parse(templates["adapter.config.example.json"]);
   config.ERP_CONNECTION.auth.password = "secret-sql-password";
   await writeFile(source, JSON.stringify(config), { mode: 0o600 });
   await writeFile(key, "secret-api-key\n", { mode: 0o600 });
+  await writeFile(password, "secret-registry-password\n", { mode: 0o600 });
   const commands: string[][] = [];
   const logs: string[] = [];
+  const inputs: Array<string | undefined> = [];
   let installs = 0;
-  const run: Run = async (args) => {
+  let accountExists = false;
+  const run: Run = async (args, options) => {
     commands.push(args);
+    if (args[0] === "runuser") args = args.slice(4);
+    if (args[0] === "getent") return { code: accountExists ? 0 : 2, stdout: "" };
+    if (args[0] === "useradd") accountExists = true;
+    if (args[0] === "systemctl") return { code: 0, stdout: args[1] === "is-enabled" ? "enabled" : "active" };
+    if (args[0] === "id" && args[1] === "--groups") return { code: 0, stdout: "skody-adapter docker" };
+    if (args[0] === "id")
+      return { code: 0, stdout: String(args[1] === "--user" ? process.getuid!() : process.getgid!()) };
     if (args[0] === "dpkg") return { code: 0, stdout: "amd64" };
     if (args[0] === "dpkg-query") return { code: 0, stdout: "installed" };
+    if (args[0] === "docker" && args[1] === "login") {
+      inputs.push(options?.input);
+      await writeFile(
+        join(directory, ".docker/config.json"),
+        JSON.stringify({ auths: { [args[2]]: { auth: "fixture" } } }),
+        { mode: 0o644 }
+      );
+    }
     return { code: 0, stdout: "" };
   };
-  const options: Options = { config: source, apiKeyFile: key, skodyUrl: "https://tenant.example.com", yes: true };
+  const options: Options = {
+    config: source,
+    apiKeyFile: key,
+    skodyUrl: "https://tenant.example.com",
+    pullPolicy: "never",
+    apply: true,
+  };
   const dependencies = {
+    executable,
     directory,
+    cronPath: join(root, "cron-job"),
     templates,
     run,
     log: (message: string) => {
       logs.push(message);
     },
-    containerUid: process.getuid!(),
-    rootUid: process.getuid!(),
-    ask: async () => {
-      throw new Error("Unexpected prompt");
+    rootOwner: { uid: process.getuid!(), gid: process.getgid!() },
+    ask: async (label: string) => {
+      throw new Error(`Missing input: ${label}`);
     },
     install: async () => {
       installs++;
     },
   };
-  return { root, directory, source, key, options, dependencies, commands, logs, installs: () => installs };
+  return {
+    root,
+    directory,
+    source,
+    key,
+    password,
+    inputs,
+    options,
+    dependencies,
+    commands,
+    logs,
+    installs: () => installs,
+  };
 }
 
 test("sets up private files, enables services, and never starts the snapshot", async () => {
   const f = await fixture();
   try {
     await setup(f.options, f.dependencies);
-    for (const path of [".env", "config/adapter.config.json", "secrets/skody-api-key"])
+    for (const path of [".env", "config/adapter.config.json", "secrets/skody-api-key", "run.lock"])
       assert.equal((await stat(join(f.directory, path))).mode & 0o777, 0o600);
     for (const path of ["config", "secrets", "data", ".docker"])
       assert.equal((await stat(join(f.directory, path))).mode & 0o777, 0o700);
     assert.equal((await stat(join(f.directory, "run.sh"))).mode & 0o777, 0o755);
+    assert.equal((await stat(join(f.directory, "adapter-skody-setup"))).mode & 0o777, 0o755);
+    assert.equal(await readFile(join(f.directory, "adapter-skody-setup"), "utf8"), "fixture executable");
     assert.equal(await readFile(join(f.directory, "run.sh"), "utf8"), templates["run.sh"]);
     assert.match(await readFile(join(f.directory, ".env"), "utf8"), /ADAPTER_IMAGE=skody-canonical-runner:local/);
-    assert.ok(f.commands.some((args) => args.join(" ") === "systemctl enable --now docker.service cron.service"));
+    assert.match(
+      await readFile(join(f.directory, ".env"), "utf8"),
+      new RegExp(`RUNNER_UID=${process.getuid!()}\nRUNNER_GID=${process.getgid!()}`)
+    );
+    assert.match(await readFile(join(f.directory, "cron.example"), "utf8"), /\* skody-adapter \/opt/);
+    assert.ok(f.commands.some((args) => args.join(" ") === "usermod --append --groups docker skody-adapter"));
+    const dockerCommands = f.commands.filter(
+      (args) => args.includes("docker") && ["info", "inspect", "config"].some((operation) => args.includes(operation))
+    );
+    assert.ok(dockerCommands.length >= 3);
+    assert.ok(dockerCommands.every((args) => args.slice(0, 4).join(" ") === "runuser --user skody-adapter --"));
+    for (const service of ["docker.service", "cron.service"])
+      assert.ok(f.commands.some((args) => args.join(" ") === `systemctl enable --now ${service}`));
+    assert.match(await readFile(f.dependencies.cronPath, "utf8"), /^\*\/20 \* \* \* \* skody-adapter /);
     assert.ok(f.commands.some((args) => args.includes("config") && args.includes("--quiet")));
     assert.ok(!f.commands.some((args) => args.includes("pull") || args.includes("run") || args.includes("crontab")));
     assert.doesNotMatch(JSON.stringify([f.logs, f.commands]), /secret-api-key|secret-sql-password/);
@@ -77,9 +136,11 @@ test("reruns preserve secrets, extensions, custom templates and run data while f
     await writeFile(join(f.directory, "data/keep"), "retained");
     await writeFile(join(f.directory, "cron.example"), "operator's schedule\n");
     await chmod(join(f.directory, "secrets/skody-api-key"), 0o644);
-    await setup({ yes: true }, f.dependencies);
+    await writeFile(f.dependencies.executable, "updated executable");
+    await setup({ apply: true }, f.dependencies);
     assert.equal(await readFile(join(f.directory, "config/adapter.config.json"), "utf8"), config);
     assert.equal(await readFile(join(f.directory, "data/keep"), "utf8"), "retained");
+    assert.equal(await readFile(join(f.directory, "adapter-skody-setup"), "utf8"), "updated executable");
     assert.equal(await readFile(join(f.directory, "cron.example"), "utf8"), "operator's schedule\n");
     assert.equal((await stat(join(f.directory, "secrets/skody-api-key"))).mode & 0o777, 0o600);
   } finally {
@@ -104,10 +165,150 @@ test("explicit replacement settings fail without changing an existing deployment
   }
 });
 
-test("declining setup leaves packages and filesystem untouched", async () => {
+test("migration refreshes only runtime IDs while retaining settings, run artifacts and the lock inode", async () => {
   const f = await fixture();
   try {
-    await setup({ ...f.options, image: "runner:local", yes: false }, { ...f.dependencies, ask: async () => "no" });
+    await setup(f.options, f.dependencies);
+    const env = (await readFile(join(f.directory, ".env"), "utf8"))
+      .replace(/^RUNNER_UID=.*$/m, "RUNNER_UID=1234")
+      .replace(/^RUNNER_GID=.*$/m, "RUNNER_GID=1235")
+      .replace("RUNNER_RETENTION_DAYS=7", "RUNNER_RETENTION_DAYS=14");
+    await writeFile(join(f.directory, ".env"), `${env}# Customer comment\n`);
+    await mkdir(join(f.directory, "data/runs/old"), { recursive: true });
+    await writeFile(join(f.directory, "data/runs/old/console.log"), "old startup failure\n");
+    const lock = await stat(join(f.directory, "run.lock"));
+    await setup({ apply: true }, f.dependencies);
+    const updated = await readFile(join(f.directory, ".env"), "utf8");
+    assert.match(updated, /RUNNER_RETENTION_DAYS=14/);
+    assert.match(updated, /# Customer comment/);
+    assert.equal(updated.match(/^RUNNER_UID=/gm)?.length, 1);
+    assert.match(updated, new RegExp(`RUNNER_UID=${process.getuid!()}\nRUNNER_GID=${process.getgid!()}`));
+    assert.equal((await stat(join(f.directory, "run.lock"))).ino, lock.ino);
+    assert.equal(await readFile(join(f.directory, "data/runs/old/console.log"), "utf8"), "old startup failure\n");
+    assert.ok(
+      f.commands.some(
+        (args) =>
+          args.join(" ") ===
+          `chown --recursive --no-dereference ${process.getuid!()}:${process.getgid!()} ${join(f.directory, "data")}`
+      )
+    );
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("inspection with supplied inputs leaves packages and filesystem untouched", async () => {
+  const f = await fixture();
+  try {
+    await setup({ ...f.options, apply: false }, f.dependencies);
+    assert.equal(f.installs(), 0);
+    await assert.rejects(stat(f.directory), { code: "ENOENT" });
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("inspection on a fresh host reports missing setup without asking for inputs or changing the host", async () => {
+  const f = await fixture();
+  try {
+    const run: Run = (args, options) => {
+      assert.ok(["dpkg", "dpkg-query", "docker", "getent", "systemctl"].includes(args[0]));
+      assert.ok(!args.some((arg) => ["install", "enable", "start", "login", "pull"].includes(arg)));
+      if (args[0] === "systemctl") return Promise.resolve({ code: 1, stdout: "inactive" });
+      if (args[0] === "dpkg-query" && args.at(-1) === "cron") return Promise.resolve({ code: 1, stdout: "" });
+      return f.dependencies.run(args, options);
+    };
+    await setup({ apply: false }, { ...f.dependencies, run });
+    assert.equal(f.installs(), 0);
+    await assert.rejects(stat(f.directory), { code: "ENOENT" });
+    const output = f.logs.join("\n");
+    assert.match(output, /Install missing packages: cron/);
+    assert.match(output, /Create the skody-adapter service account/);
+    assert.match(output, /Enable docker.service at boot/);
+    assert.match(output, /Start cron.service/);
+    assert.match(output, /Adapter configuration is needed/);
+    assert.match(output, /API key is needed/);
+    assert.match(output, /Tenant URL is needed/);
+    assert.match(output, /Inspection only; no changes made/);
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("inspection reports a configured installation without rewriting files or inspecting runs", async () => {
+  const f = await fixture();
+  try {
+    await setup(f.options, f.dependencies);
+    // A previous execution's contents must have no influence on setup inspection.
+    await mkdir(join(f.directory, "data/runs/broken"), { recursive: true });
+    await writeFile(join(f.directory, "data/runs/broken/diagnostics.ndjson"), "invalid log");
+    const paths = [".env", "config/adapter.config.json", "secrets/skody-api-key", "run.lock", "adapter-skody-setup"];
+    const before = await Promise.all(paths.map((path) => stat(join(f.directory, path))));
+    const cronBefore = await stat(f.dependencies.cronPath);
+    f.logs.length = 0;
+    f.commands.length = 0;
+    await setup({ apply: false }, f.dependencies);
+    assert.ok(f.logs.includes("No local setup changes needed."));
+    assert.equal(f.installs(), 1);
+    const after = await Promise.all(paths.map((path) => stat(join(f.directory, path))));
+    assert.equal((await stat(f.dependencies.cronPath)).mtimeMs, cronBefore.mtimeMs);
+    for (let i = 0; i < paths.length; i++) {
+      for (const field of ["mode", "uid", "gid", "ino", "mtimeMs", "ctimeMs"] as const)
+        assert.equal(after[i][field], before[i][field], `${paths[i]} ${field}`);
+    }
+    assert.ok(
+      f.commands.every((args) => ["dpkg", "dpkg-query", "docker", "getent", "id", "systemctl"].includes(args[0]))
+    );
+    assert.ok(
+      !f.commands.some((args) =>
+        args.some((arg) => ["enable", "start", "login", "pull", "info", "inspect", "run"].includes(arg))
+      )
+    );
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("inspection reports permission, identity, executable and group repairs without applying them", async () => {
+  const f = await fixture();
+  try {
+    await setup(f.options, f.dependencies);
+    const key = join(f.directory, "secrets/skody-api-key");
+    await chmod(key, 0o644);
+    const env = (await readFile(join(f.directory, ".env"), "utf8")).replace(/^RUNNER_UID=.*$/m, "RUNNER_UID=7");
+    await writeFile(join(f.directory, ".env"), env);
+    await writeFile(f.dependencies.executable, "new executable");
+    f.logs.length = 0;
+    const run: Run = (args, options) => {
+      if (args[0] === "id" && args[1] === "--groups") return Promise.resolve({ code: 0, stdout: "skody-adapter" });
+      if (args[0] === "systemctl" && args[1] === "is-enabled")
+        return Promise.resolve({ code: 0, stdout: "enabled-runtime" });
+      return f.dependencies.run(args, options);
+    };
+    await setup({ apply: false }, { ...f.dependencies, run });
+    const output = f.logs.join("\n");
+    assert.match(output, /Repair ownership or permissions: .*secrets\/skody-api-key/);
+    assert.match(output, /Update RUNNER_UID and RUNNER_GID/);
+    assert.match(output, /Replace the installed setup executable/);
+    assert.match(output, /Add skody-adapter to the docker group/);
+    assert.match(output, /Enable docker.service at boot/);
+    assert.doesNotMatch(output, /secret-api-key|secret-sql-password/);
+    assert.equal((await stat(key)).mode & 0o777, 0o644);
+    assert.equal(await readFile(join(f.directory, ".env"), "utf8"), env);
+    assert.equal(await readFile(join(f.directory, "adapter-skody-setup"), "utf8"), "fixture executable");
+    assert.equal(f.installs(), 1);
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("inspection with registry credentials does not log in, pull, or print secrets", async () => {
+  const f = await fixture();
+  try {
+    await setup({ ...remoteOptions(f), apply: false }, f.dependencies);
+    assert.deepEqual(f.inputs, []);
+    assert.ok(!f.commands.some((args) => args.includes("login") || args.includes("pull")));
+    assert.doesNotMatch(f.logs.join("\n"), /secret-registry-password|secret-api-key|secret-sql-password/);
     assert.equal(f.installs(), 0);
     await assert.rejects(stat(f.directory), { code: "ENOENT" });
   } finally {
@@ -120,7 +321,7 @@ test("invalid JSON and missing unattended inputs fail before host changes", asyn
   try {
     await writeFile(f.source, "not JSON");
     await assert.rejects(setup(f.options, f.dependencies), /valid JSON/);
-    await assert.rejects(setup({ yes: true }, f.dependencies), /Unattended setup requires/);
+    await assert.rejects(setup({ apply: true }, f.dependencies), /Missing input/);
     assert.deepEqual(f.commands, []);
     assert.equal(f.installs(), 0);
   } finally {
@@ -167,6 +368,146 @@ test("package installation failure leaves deployment files untouched and can be 
     await assert.rejects(stat(f.directory), { code: "ENOENT" });
     await setup(f.options, f.dependencies);
     assert.equal(await readFile(join(f.directory, "secrets/skody-api-key"), "utf8"), "secret-api-key\n");
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("ACR setup passes the password through stdin, secures Docker config, and pulls before success", async () => {
+  const f = await fixture();
+  try {
+    await setup(remoteOptions(f), f.dependencies);
+    assert.deepEqual(f.inputs, ["secret-registry-password\n"]);
+    assert.equal((await stat(join(f.directory, ".docker/config.json"))).mode & 0o777, 0o600);
+    const login = f.commands.findIndex((args) => args.includes("login"));
+    const pull = f.commands.findIndex((args) => args.includes("pull"));
+    assert.ok(login >= 0 && pull > login);
+    assert.ok(f.commands.findIndex((args) => args.join(" ") === "systemctl enable --now cron.service") > pull);
+    assert.deepEqual(f.commands[login], [
+      "runuser",
+      "--user",
+      "skody-adapter",
+      "--",
+      "docker",
+      "login",
+      "skodypublicacr.azurecr.us",
+      "--username",
+      "install-01",
+      "--password-stdin",
+    ]);
+    assert.ok(f.commands[pull].includes("run.lock"));
+    assert.ok(f.commands[pull].includes("300s"));
+    assert.doesNotMatch(JSON.stringify([f.logs, f.commands]), /secret-registry-password/);
+    const env = await readFile(join(f.directory, ".env"), "utf8");
+    assert.match(env, /RUNNER_PULL_POLICY=always/);
+    assert.match(env, /ADAPTER_IMAGE=skodypublicacr.azurecr.us\/canonical\/runner:stable/);
+    assert.doesNotMatch(env, /secret-registry-password/);
+    assert.deepEqual(await readdir(join(f.directory, "secrets")), ["skody-api-key"]);
+    assert.ok(!f.commands.some((args) => args.includes("run") || args.includes("crontab")));
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("reruns reuse Docker credentials and explicit rotation replaces only Docker authentication", async () => {
+  const f = await fixture();
+  try {
+    await setup(remoteOptions(f), f.dependencies);
+    const config = await readFile(join(f.directory, "config/adapter.config.json"), "utf8");
+    await chmod(join(f.directory, ".docker/config.json"), 0o644);
+    await setup({ apply: true }, f.dependencies);
+    assert.equal(f.inputs.length, 1);
+    assert.equal((await stat(join(f.directory, ".docker/config.json"))).mode & 0o777, 0o600);
+    await writeFile(f.password, "replacement-secret\n");
+    await setup({ apply: true, registryUsername: "install-01", registryPasswordFile: f.password }, f.dependencies);
+    assert.deepEqual(f.inputs, ["secret-registry-password\n", "replacement-secret\n"]);
+    assert.equal(await readFile(join(f.directory, "config/adapter.config.json"), "utf8"), config);
+    assert.equal(await readFile(join(f.directory, "secrets/skody-api-key"), "utf8"), "secret-api-key\n");
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+for (const failure of ["login", "pull"]) {
+  test(`failed ${failure} does not report setup success or start a snapshot`, async () => {
+    const f = await fixture();
+    try {
+      const run: Run = (args, options) =>
+        args.includes(failure)
+          ? Promise.resolve({ code: failure === "pull" ? 124 : 1, stdout: "" })
+          : f.dependencies.run(args, options);
+      await assert.rejects(setup(remoteOptions(f), { ...f.dependencies, run }), /failed \(exit/);
+      assert.ok(!f.logs.some((line) => line.includes("Setup complete")));
+      assert.ok(!f.commands.some((args) => args.includes("run")));
+      await assert.rejects(stat(f.dependencies.cronPath), { code: "ENOENT" });
+      assert.ok(!f.commands.some((args) => args.join(" ") === "systemctl enable --now cron.service"));
+    } finally {
+      await rm(f.root, { recursive: true });
+    }
+  });
+}
+
+test("remote setup requires unattended credentials or a hidden interactive password", async () => {
+  const f = await fixture();
+  try {
+    await assert.rejects(
+      setup({ ...f.options, pullPolicy: "always" }, f.dependencies),
+      /Missing input: Registry username/
+    );
+    assert.equal(f.installs(), 0);
+    const hidden: string[] = [];
+    await setup(
+      { ...f.options, pullPolicy: "always", image: "registry.azurecr.us/canonical/runner:stable", apply: true },
+      {
+        ...f.dependencies,
+        ask: async (label, _fallback, secret) => {
+          if (secret) hidden.push(label);
+          if (label === "Registry username") return "install-01";
+          if (label === "Registry password (hidden)") return "interactive-secret";
+          throw new Error(`Unexpected prompt ${label}`);
+        },
+      }
+    );
+    assert.deepEqual(hidden, ["Registry password (hidden)"]);
+    assert.doesNotMatch(JSON.stringify([f.logs, f.commands]), /interactive-secret/);
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("stale launchers require explicit migration before host changes", async () => {
+  const f = await fixture();
+  try {
+    await setup(f.options, f.dependencies);
+    await writeFile(join(f.directory, "run.sh"), "old local-only launcher\n");
+    await assert.rejects(setup({ apply: true }, f.dependencies), /Pause the schedule/);
+    assert.equal(f.installs(), 1);
+    assert.equal(await readFile(join(f.directory, "run.sh"), "utf8"), "old local-only launcher\n");
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("linked Docker credential files are rejected before login", async () => {
+  const f = await fixture();
+  try {
+    await setup(f.options, f.dependencies);
+    await symlink(f.key, join(f.directory, ".docker/config.json"));
+    await assert.rejects(setup(remoteOptions(f), f.dependencies), /regular file without links/);
+    assert.equal(f.inputs.length, 0);
+    assert.equal(await readFile(f.key, "utf8"), "secret-api-key\n");
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("the distributed x64 image is rejected on an arm64 host before installing packages", async () => {
+  const f = await fixture();
+  try {
+    const run: Run = (args, options) =>
+      args[0] === "dpkg" ? Promise.resolve({ code: 0, stdout: "arm64" }) : f.dependencies.run(args, options);
+    await assert.rejects(setup(remoteOptions(f), { ...f.dependencies, run }), /x64/);
+    assert.equal(f.installs(), 0);
   } finally {
     await rm(f.root, { recursive: true });
   }

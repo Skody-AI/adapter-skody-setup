@@ -1,11 +1,12 @@
 import { readFile } from "node:fs/promises";
 
+// Setup owns all host deployment templates and embeds them in its executable.
 export const templateNames = [
   "compose.yaml",
-  "run.sh",
   "cron.example",
   "adapter.config.example.json",
   ".env.example",
+  "run.sh",
 ] as const;
 export type Templates = Record<(typeof templateNames)[number], string>;
 declare const BUNDLED_TEMPLATES: Templates | undefined;

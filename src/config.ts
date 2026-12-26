@@ -68,7 +68,7 @@ export function tenantOrigin(value: string): string {
     const url = new URL(value);
     if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash)
       throw new Error();
-    // These characters are also safe in the launcher's shell-sourced .env file.
+    // Keep settings literal and compatible with both Node dotenv and Docker Compose.
     if (!/^https:\/\/[A-Za-z0-9.-]+(:[0-9]+)?$/.test(url.origin)) throw new Error();
     return url.origin;
   } catch {
@@ -92,15 +92,17 @@ export function readEnv(contents: string): Record<string, string> {
   const values: Record<string, string> = {};
   for (const line of contents.split(/\r?\n/)) {
     if (!line.trim() || line.trimStart().startsWith("#")) continue;
-    const match = /^(ADAPTER_IMAGE|SKODY_URL|RUNNER_TIMEOUT_SECONDS|RUNNER_RETENTION_DAYS)=([^\s'"`$\\;|&<>]+)$/.exec(
-      line
-    );
+    const match =
+      /^(ADAPTER_IMAGE|SKODY_URL|RUNNER_PULL_POLICY|RUNNER_TIMEOUT_SECONDS|RUNNER_RETENTION_DAYS|RUNNER_UID|RUNNER_GID)=([^\s'"`$\\;|&<>]+)$/.exec(
+        line
+      );
     if (!match || values[match[1]] !== undefined)
       throw new Error("Existing .env must use unique, literal runner KEY=value assignments.");
     values[match[1]] = match[2];
   }
   imageName(values.ADAPTER_IMAGE ?? "");
   tenantOrigin(values.SKODY_URL ?? "");
+  if (values.RUNNER_PULL_POLICY !== undefined) pullPolicy(values.RUNNER_PULL_POLICY);
   for (const key of ["RUNNER_TIMEOUT_SECONDS", "RUNNER_RETENTION_DAYS"]) {
     if (values[key] === undefined) continue;
     const value = Number(values[key]);
@@ -108,4 +110,23 @@ export function readEnv(contents: string): Record<string, string> {
       throw new Error(`${key} must be a positive integer within the runner's supported range.`);
   }
   return values;
+}
+export const defaultImage = "skodypublicacr.azurecr.us/canonical/runner:stable";
+
+export function pullPolicy(value: string): "always" | "never" {
+  if (value !== "always" && value !== "never") throw new Error("Pull policy must be always or never.");
+  return value;
+}
+
+/** Credentials go to the explicit registry in the image, never an inferred Docker Hub host. */
+export function registryHost(image: string): string {
+  const [host, repository] = imageName(image).split("/");
+  if (
+    !repository ||
+    !/^[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]+)?$/.test(host) ||
+    !(host.includes(".") || host.includes(":") || host === "localhost")
+  ) {
+    throw new Error("Pulling requires a registry-qualified image. Use --pull-policy never for a local image.");
+  }
+  return host;
 }

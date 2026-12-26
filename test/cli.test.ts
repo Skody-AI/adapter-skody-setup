@@ -27,6 +27,10 @@ test("help works away from a checkout without root or configuration", () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Ubuntu Server 24.04/);
   assert.match(result.stdout, /--api-key-file/);
+  assert.match(result.stdout, /--apply/);
+  assert.match(result.stdout, /--schedule/);
+  assert.match(result.stdout, /every 20 minutes/);
+  assert.doesNotMatch(result.stdout, /--yes/);
 });
 
 test("version reports Git identity and date without a manual version number", () => {
@@ -37,14 +41,33 @@ test("version reports Git identity and date without a manual version number", ()
   assert.ok(Number.isFinite(Date.parse(identity.builtAt)));
 });
 
+test("run help works without setup, root, or configuration", () => {
+  const result = cli(["run", "--help"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /never performs setup/);
+});
+
+test("run rejects setup flags instead of provisioning the host", () => {
+  const result = cli(["run", "--apply"]);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /Unknown option/);
+  assert.doesNotMatch(result.stdout, /Install|Continue|SQL/);
+});
+
 test("rejects unexpected flags before touching the host", () => {
   const result = cli(["--unknown-flag"]);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Unknown option/);
 });
 
-test("non-root setup stops before any install or prompts", { skip: process.getuid?.() === 0 }, () => {
+test("the removed --yes flag cannot authorize setup changes", () => {
   const result = cli(["--yes"]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Unknown option/);
+});
+
+test("non-root setup stops before any install or prompts", { skip: process.getuid?.() === 0 }, () => {
+  const result = cli(["--apply"]);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /sudo|Ubuntu Server/);
 });

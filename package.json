@@ -13,9 +13,9 @@
     "format": "prettier --write src scripts test README.md package.json tsconfig.json .prettierrc.json .github/workflows/build.yml",
     "format:check": "prettier --check src scripts test README.md package.json tsconfig.json .prettierrc.json .github/workflows/build.yml",
     "test": "npm run typecheck && npm run build && node --test test/*.test.ts",
+    "test:integration": "node --test --test-concurrency=1 test/integration/ubuntu.test.ts",
     "build": "node scripts/build.ts",
-    "build:exe": "node scripts/build-exe.ts",
-    "sync-templates": "node scripts/sync-templates.ts"
+    "build:exe": "node scripts/build-exe.ts"
   },
   "dependencies": {
     "zx": "8.8.0"

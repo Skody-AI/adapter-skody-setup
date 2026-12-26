@@ -8,21 +8,36 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "26"
+          node-version: "22"
           cache: npm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
       - run: npm ci
       - run: npm run format:check
       - run: npm test
       - run: npm run build:exe
       - name: Test the executable
-        run: SETUP_TEST_EXE="$PWD/dist/adapter-skody-setup-linux-x64" node --test test/cli.test.ts
+        run: SETUP_TEST_EXE="$PWD/dist/adapter-skody-setup-linux-x64" node --test test/cli.test.ts test/launcher-cli.test.ts
+      - name: Test a fresh Ubuntu installation
+        run: npm run test:integration
+      - name: Upload integration diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adapter-setup-integration
+          path: |
+            .agent/temp/integration/**/*.log
+            .agent/temp/integration/**/runs/**
+          include-hidden-files: true
       - name: Package the executable and license notices
         run: |
-          tar -czf dist/adapter-skody-setup-linux-x64.tar.gz README.md LICENSE -C dist adapter-skody-setup-linux-x64 THIRD_PARTY_NOTICES.txt NODE_LICENSE.txt
+          tar -czf dist/adapter-skody-setup-linux-x64.tar.gz README.md LICENSE -C dist adapter-skody-setup-linux-x64 adapter-skody-setup.mjs THIRD_PARTY_NOTICES.txt BUN_LICENSE.md
           cd dist
           sha256sum adapter-skody-setup-linux-x64.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@v4
@@ -49,4 +64,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
           REVISION: ${{ github.sha }}
         run: |
-          gh release create "sha-$REVISION" dist/adapter-skody-setup-linux-x64.tar.gz dist/SHA256SUMS --target "$REVISION" --title "Linux setup ${REVISION:0:12}" --notes "Standalone Linux setup built from commit $REVISION. Includes Node; no Node installation is required on the customer host."
+          gh release create "sha-$REVISION" dist/adapter-skody-setup-linux-x64.tar.gz dist/SHA256SUMS --target "$REVISION" --title "Linux setup ${REVISION:0:12}" --notes "Standalone Linux setup built from commit $REVISION. Includes Bun; no Node or Bun installation is required on the customer host."

@@ -7,7 +7,7 @@ export type Prompt = (label: string, fallback?: string, secret?: boolean) => Pro
 export const prompt: Prompt = async (label, fallback, secret = false) => {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     throw new Error(
-      "Interactive input requires a terminal. Supply --config, --api-key-file, --skody-url, --image and --yes for unattended setup."
+      "Interactive input requires a terminal. For unattended --apply, supply --config, --api-key-file and --skody-url; registry access also needs --registry-username and --registry-password-file unless credentials are already installed."
     );
   }
   let muted = false;
