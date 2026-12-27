@@ -269,7 +269,12 @@ uses the existing lock across pull and execution, captures console output, and
 writes/uploads launcher diagnostics as NDJSON. Success produces one brief completion
 record with execution ID and duration; overlap produces one brief skip record.
 Only failures include captured console output in the structured record. Raw output
-remains in `console.log`. The command never prompts or installs packages.
+remains in `console.log`, without terminal color codes. Manual runs also stream output
+to the terminal; cron keeps runner output in the log files. Setup health checks and manual
+runs enable runner colors on terminals, accept `FORCE_COLOR=0` through `3`, and honor
+`NO_COLOR` as an explicit opt-out. Pass these variables after `sudo` when needed,
+for example `sudo NO_COLOR=1 ./adapter-skody-setup-linux-x64 --apply`.
+The command never prompts or installs packages.
 `run --directory /path/to/deployment` selects another deployment directory.
 The launcher reads literal dotenv assignments; exported settings take precedence except
 the runtime UID/GID, which always match the launcher. Running the launcher as root

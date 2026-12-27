@@ -6,6 +6,7 @@ import { setup } from "../src/setup.ts";
 import type { Options } from "../src/setup.ts";
 import type { Run } from "../src/host.ts";
 import { loadTemplates } from "../src/templates.ts";
+import { runnerColorArgs } from "../src/console-color.ts";
 
 const temporary = resolve(".agent/temp/tests");
 await mkdir(temporary, { recursive: true });
@@ -154,7 +155,17 @@ test("sets up private files, enables services, and never starts the snapshot", a
     assert.ok(check);
     assert.ok(check.includes("run.lock"));
     assert.ok(check.includes("90s"));
-    assert.deepEqual(check.slice(-8), ["run", "--rm", "--no-deps", "--pull", "never", "-T", "adapter", "--check"]);
+    assert.deepEqual(check.slice(check.indexOf("run")), [
+      "run",
+      "--rm",
+      "--no-deps",
+      "--pull",
+      "never",
+      "-T",
+      ...runnerColorArgs(),
+      "adapter",
+      "--check",
+    ]);
     assert.ok(f.commands.filter((args) => args.includes("run")).every((args) => args.includes("--check")));
     assert.doesNotMatch(JSON.stringify([f.logs, f.commands]), /secret-api-key|secret-sql-password/);
   } finally {

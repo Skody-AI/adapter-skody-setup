@@ -10,6 +10,9 @@ declare const BUILD_IDENTITY: { revision: string; builtAt: string; commitDate: s
 // Defined only by the executable compiler; a source bundle must not install the host's runtime binary.
 declare const BUILD_STANDALONE: boolean | undefined;
 
+// zx's Chalk version predates NO_COLOR support; honor the same opt-out as the runner.
+if (process.env.NO_COLOR !== undefined) chalk.level = 0;
+
 const help = `Skody adapter setup — Ubuntu Server 24.04 LTS
 
 Usage: sudo ./adapter-skody-setup [options]

@@ -8,7 +8,7 @@ const executable = process.env.SETUP_TEST_EXE;
 const directory = resolve(".agent/temp/cli-test");
 await mkdir(directory, { recursive: true });
 
-function cli(args: string[]) {
+function cli(args: string[], env: NodeJS.ProcessEnv = {}) {
   const result = spawnSync(
     executable ?? process.execPath,
     executable ? args : [resolve("dist/adapter-skody-setup.mjs"), ...args],
@@ -16,6 +16,7 @@ function cli(args: string[]) {
       cwd: directory,
       encoding: "utf8",
       timeout: 10_000,
+      env: { ...process.env, ...env },
     }
   );
   assert.ifError(result.error);
@@ -65,6 +66,15 @@ test("run help works without setup, root, or configuration", () => {
   assert.match(result.stdout, /Never performs setup/);
   assert.match(result.stdout, /--mode snapshot/);
   assert.match(result.stdout, /deltaEnabled/);
+});
+
+test("NO_COLOR disables setup colors even when FORCE_COLOR is enabled", () => {
+  const enabled = cli(["--help"], { FORCE_COLOR: "1", NO_COLOR: undefined });
+  assert.equal(enabled.status, 0, enabled.stderr);
+  assert.match(enabled.stdout, /\u001b/);
+  const disabled = cli(["--help"], { FORCE_COLOR: "1", NO_COLOR: "1" });
+  assert.equal(disabled.status, 0, disabled.stderr);
+  assert.doesNotMatch(disabled.stdout, /\u001b/);
 });
 
 test("run rejects setup flags instead of provisioning the host", () => {

@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { runAdapter } from "../src/launcher.ts";
 import { launch, type Launch } from "../src/launcher-process.ts";
+import { runnerColorArgs } from "../src/console-color.ts";
 
 const temporary = resolve(".agent/temp/launcher-tests");
 await mkdir(temporary, { recursive: true });
@@ -64,7 +65,11 @@ test("successful runs report one brief launcher record and retain raw console ou
   assert.equal(f.commands.length, 2);
   assert.ok(
     f.commands.every(({ args }) =>
-      args.join(" ").endsWith("run --rm --no-deps --pull never -T adapter --mode snapshot")
+      args
+        .join(" ")
+        .endsWith(
+          `run --rm --no-deps --pull never -T ${runnerColorArgs(f.dependencies.env).join(" ")} adapter --mode snapshot`
+        )
     )
   );
   assert.notEqual(f.commands[0].env.RUNNER_EXECUTION_ID, f.commands[1].env.RUNNER_EXECUTION_ID);
@@ -110,6 +115,18 @@ test("delta mode reaches the container, which owns the API enablement check", as
   assert.equal(record.metadata.mode, "delta");
   assert.equal(record.metadata.event, "launcher.finished");
   assert.equal(f.uploaded.length, 1);
+});
+
+test("launcher carries color overrides into the runner and honors NO_COLOR", async (t) => {
+  const f = await fixture(t);
+  delete f.dependencies.env.NO_COLOR;
+  f.dependencies.env.FORCE_COLOR = "2";
+  assert.equal(await f.run(), 0);
+  assert.ok(f.commands[0].args.join(" ").includes("--env FORCE_COLOR=2 adapter"));
+  f.dependencies.env.NO_COLOR = "1";
+  assert.equal(await f.run(), 0);
+  assert.ok(f.commands[1].args.join(" ").includes("--env NO_COLOR=1 adapter"));
+  assert.ok(!f.commands[1].args.some((arg) => arg.startsWith("FORCE_COLOR=")));
 });
 
 test("unknown modes fail before Docker without becoming snapshots", async (t) => {

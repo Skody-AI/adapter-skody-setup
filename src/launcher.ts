@@ -7,6 +7,7 @@ import { pullPolicy } from "./config.ts";
 import { deploymentDirectory, preflightDirectory } from "./files.ts";
 import { launch, type Launch } from "./launcher-process.ts";
 import { LauncherDiagnostics } from "./launcher-diagnostics.ts";
+import { runnerColorArgs } from "./console-color.ts";
 
 interface Dependencies {
   directory?: string;
@@ -105,7 +106,19 @@ export async function runAdapter(dependencies: Dependencies = {}): Promise<numbe
     }
     step = "docker";
     const code = await execute(
-      [...compose, "run", "--rm", "--no-deps", "--pull", "never", "-T", "adapter", "--mode", mode],
+      [
+        ...compose,
+        "run",
+        "--rm",
+        "--no-deps",
+        "--pull",
+        "never",
+        "-T",
+        ...runnerColorArgs(env),
+        "adapter",
+        "--mode",
+        mode,
+      ],
       options
     );
     if (code === 0) {

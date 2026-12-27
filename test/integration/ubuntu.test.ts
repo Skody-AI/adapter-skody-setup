@@ -36,6 +36,10 @@ test(
       target: "node22",
       format: "esm",
       bundle: true,
+      // zx bundles CommonJS dependencies that load Node built-ins via require().
+      banner: {
+        js: 'import { createRequire as __fixtureCreateRequire } from "node:module"; const require = __fixtureCreateRequire(import.meta.url);',
+      },
     });
     await writeFile(
       join(fixture, "runner/Dockerfile"),
@@ -199,7 +203,7 @@ test(
     const failedCheck = await inside(...installArgs);
     await writeFile(join(temporary, "failed-check.log"), failedCheck.stdout + failedCheck.stderr);
     assert.notEqual(failedCheck.exitCode, 0);
-    assert.match(failedCheck.stdout, /Fixture health check failed/);
+    assert.match(failedCheck.stdout, /Fixture health check failed/, failedCheck.stderr);
     assert.notEqual((await inside("test", "-e", "/etc/cron.d/skody-adapter")).exitCode, 0);
     assert.equal(await timezone(), originalTimezone);
     await setControl({});
@@ -267,6 +271,7 @@ test(
       await setControl({});
       const result = await launch();
       assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+      assert.doesNotMatch(result.stdout + result.stderr, /Fixture container completed|\u001b/);
       const [id] = await ids();
       const info = JSON.parse(await read(`${deployment}/data/runs/${id}/fixture.json`));
       assert.deepEqual(info, { uid: Number(uid), gid: Number(gid) });
@@ -280,6 +285,37 @@ test(
         (await records(id)).map((record) => record.metadata.event),
         ["execution.finished", "launcher.finished"]
       );
+    });
+
+    await t.test("setup and interactive launcher forward colors while saved logs remain plain", async () => {
+      const checkedColor = await inside("env", "FORCE_COLOR=1", "/fixture/setup", "--apply");
+      assert.equal(checkedColor.exitCode, 0, checkedColor.stdout + checkedColor.stderr);
+      assert.match(checkedColor.stdout, /\u001b\[34mFixture health check passed\.\u001b\[39m/);
+      const checkedPlain = await inside("env", "NO_COLOR=1", "/fixture/setup", "--apply");
+      assert.equal(checkedPlain.exitCode, 0, checkedPlain.stdout + checkedPlain.stderr);
+      assert.doesNotMatch(checkedPlain.stdout + checkedPlain.stderr, /\u001b/);
+      const before = new Set(await ids());
+      const manual = await docker(
+        "exec",
+        "-t",
+        name,
+        "env",
+        "FORCE_COLOR=1",
+        "runuser",
+        "--user",
+        "skody-adapter",
+        "--",
+        `${deployment}/adapter-skody-setup`,
+        "run"
+      );
+      assert.equal(manual.exitCode, 0, manual.stdout + manual.stderr);
+      assert.match(manual.stdout, /\u001b\[34mFixture container completed\.\u001b\[39m/);
+      const [id] = (await ids()).filter((value) => !before.has(value));
+      assert.ok(id);
+      const saved = await read(`${deployment}/data/runs/${id}/console.log`);
+      assert.match(saved, /Fixture container completed/);
+      assert.doesNotMatch(saved, /\u001b/);
+      assert.doesNotMatch(await read(`${deployment}/data/runs/${id}/diagnostics.ndjson`), /\u001b/);
     });
 
     await t.test("overlap skips immediately while a real container is running", async () => {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
+import { chalk } from "zx";
 
 // An ERP-free fixture: exercise the installed Compose mounts and numeric identity.
 // Canonical's extraction, API and retention algorithms have their own tests.
@@ -14,7 +15,7 @@ if (process.argv.length === 3 && process.argv[2] === "--check") {
   await writeFile("/data/integration-check.json", JSON.stringify({ uid: process.getuid!(), gid: process.getgid!() }), {
     mode: 0o600,
   });
-  console.log(control.checkFails ? "Fixture health check failed." : "Fixture health check passed.");
+  console.log(chalk.blue(control.checkFails ? "Fixture health check failed." : "Fixture health check passed."));
   process.exit(control.checkFails ? 1 : 0);
 }
 assert.deepEqual(process.argv.slice(2), ["--mode", "snapshot"]);
@@ -45,4 +46,4 @@ await appendFile(
   }) + "\n",
   { mode: 0o600 }
 );
-console.log("Fixture container completed.");
+console.log(chalk.blue("Fixture container completed."));

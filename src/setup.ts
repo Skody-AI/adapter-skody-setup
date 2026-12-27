@@ -39,6 +39,7 @@ import {
 import { inspectSetup } from "./inspection.ts";
 import { cronPath, inspectCron, installCron } from "./cron.ts";
 import { printSetupSummary, type SetupStatus } from "./summary.ts";
+import { runnerColorArgs } from "./console-color.ts";
 
 export interface Options {
   config?: string;
@@ -337,7 +338,7 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
         "always",
         "adapter",
       ],
-      dockerOptions
+      { ...dockerOptions, inherit: true }
     );
   } else {
     log(`Checking local image: ${chalk.cyan(image)}`);
@@ -370,6 +371,7 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
       "--pull",
       "never",
       "-T",
+      ...runnerColorArgs(),
       "adapter",
       "--check",
     ],
