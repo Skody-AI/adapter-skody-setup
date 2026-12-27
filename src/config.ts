@@ -44,13 +44,21 @@ export function validateConfig(value: unknown): AdapterConfig {
   text(auth.domain, "SQL domain", true);
   text(auth.username, "SQL username");
   text(auth.password, "SQL password");
-  const zone = text(config.IANA_TIMEZONE, "IANA_TIMEZONE");
+  timezoneName(config.IANA_TIMEZONE);
+  return config as unknown as AdapterConfig;
+}
+
+/** Normalize aliases and casing for the system timezone, without rewriting imported JSON. */
+export function timezoneName(value: unknown): string {
+  const zone = text(value, "IANA_TIMEZONE");
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: zone });
+    const resolved = new Intl.DateTimeFormat("en-US", { timeZone: zone }).resolvedOptions().timeZone;
+    // Intl also accepts fixed offsets, which are not named zones understood by timedatectl.
+    if (/^[+-]/.test(resolved)) throw new Error();
+    return resolved;
   } catch {
     throw new Error("IANA_TIMEZONE must be a valid IANA timezone.");
   }
-  return config as unknown as AdapterConfig;
 }
 
 export function parseConfig(contents: string): AdapterConfig {
@@ -72,7 +80,7 @@ export function tenantOrigin(value: string): string {
     if (!/^https:\/\/[A-Za-z0-9.-]+(:[0-9]+)?$/.test(url.origin)) throw new Error();
     return url.origin;
   } catch {
-    throw new Error("Skody URL must be an HTTPS tenant origin without a path or credentials.");
+    throw new Error("Skody tenant base URL must use https://, without a path or credentials.");
   }
 }
 

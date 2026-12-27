@@ -60,6 +60,7 @@ test(
       assert.equal(result.exitCode, 0, result.stderr);
     };
     const read = (path: string) => checked("cat", path);
+    const timezone = () => checked("timedatectl", "show", "--property=Timezone", "--value");
     const setControl = async (value: { wait?: boolean; remove?: string[] }) => {
       const path = `${deployment}/data/integration-control.json`;
       // The running fixture must never read JSON while it is being rewritten.
@@ -133,13 +134,24 @@ test(
     assert.equal(started.exitCode, 0, started.stderr);
     console.log("Ubuntu container started; waiting for systemd.");
     await until("systemd boot", async () => (await inside("test", "-d", "/run/systemd/system")).exitCode === 0);
+    await until("system bus", async () => (await inside("test", "-S", "/run/dbus/system_bus_socket")).exitCode === 0);
     assert.equal((await inside("sh", "-c", "command -v docker")).exitCode, 127, "Docker must not be preinstalled");
     assert.notEqual((await inside("sh", "-c", "command -v node")).exitCode, 0, "Node must not be preinstalled");
     assert.notEqual((await inside("sh", "-c", "command -v bun")).exitCode, 0, "Bun must not be preinstalled");
     await checked("/fixture/setup", "--help");
-    const preview = await checked("/fixture/setup", "--pull-policy", "never");
+    const originalTimezone = await timezone();
+    assert.notEqual(originalTimezone, "America/New_York", "exercise a fresh VM with a different timezone");
+    const preview = await checked(
+      "/fixture/setup",
+      "--config",
+      "/fixture/adapter.config.json",
+      "--pull-policy",
+      "never"
+    );
     assert.match(preview, /Pending setup changes/);
+    assert.match(preview, /Set VM timezone from .* to America\/New_York/);
     assert.match(preview, /Inspection only; no changes made/);
+    assert.equal(await timezone(), originalTimezone, "inspection must not change the VM timezone");
     assert.notEqual(
       (await inside("test", "-e", deployment)).exitCode,
       0,
@@ -171,11 +183,14 @@ test(
       // No scheduled execution during installation tests; the last test enables every-minute runs.
       "--schedule",
       "0 0 31 2 *",
+      "--delta-schedule",
+      "0 0 31 2 *",
       "--apply"
     );
     await writeFile(join(temporary, "install.log"), install.stdout + install.stderr);
     assert.equal(install.exitCode, 0, install.stdout + install.stderr);
     console.log("Installation completed; checking service account, Docker and Compose.");
+    assert.equal(await timezone(), "America/New_York");
     const uid = await checked("id", "--user", "skody-adapter");
     const gid = await checked("id", "--group", "skody-adapter");
     assert.notEqual(uid, "0");
@@ -194,6 +209,8 @@ test(
     assert.match(await read(`${deployment}/cron.example`), /\* skody-adapter \/opt/);
     const scheduled = await read("/etc/cron.d/skody-adapter");
     assert.match(scheduled, /^0 0 31 2 \* skody-adapter /);
+    assert.match(scheduled, /^0 0 31 2 .* --mode snapshot$/m);
+    assert.match(scheduled, /^0 0 31 2 .* --mode delta$/m);
     assert.equal(await checked("stat", "-c", "%u:%g:%a", "/etc/cron.d/skody-adapter"), "0:0:644");
     assert.notEqual(
       (await inside("test", "-e", `${deployment}/data/runs`)).exitCode,
@@ -218,6 +235,9 @@ test(
       }
       const valid = await checked("/fixture/setup", "--schedule", "15 3 * * mon-fri");
       assert.match(valid, /Change cron schedule/);
+      assert.equal(await read("/etc/cron.d/skody-adapter"), scheduled);
+      const delta = await checked("/fixture/setup", "--delta-schedule", "*/10 * * * *");
+      assert.match(delta, /Update delta cron schedule/);
       assert.equal(await read("/etc/cron.d/skody-adapter"), scheduled);
     });
 
@@ -323,6 +343,7 @@ test(
         },
         60_000
       );
+      assert.equal(await timezone(), "America/New_York", "shop timezone persists after reboot");
       await setControl({});
       const result = await launch();
       assert.equal(result.exitCode, 0, result.stdout + result.stderr);
@@ -330,10 +351,15 @@ test(
 
     await t.test("cron invokes the launcher as the non-login service account", async () => {
       const before = new Set(await ids());
-      const preview = await checked("/fixture/setup", "--schedule", "* * * * *");
+      // Limit the hours to shop-local time, so a cron daemon still using UTC would not run.
+      // Include the next hour in case this test crosses an hour boundary.
+      const hour = Number(await checked("date", "+%H"));
+      const localSchedule = `* ${hour},${(hour + 1) % 24} * * *`;
+      const preview = await checked("/fixture/setup", "--snapshot-schedule", localSchedule);
       assert.match(preview, /Change cron schedule/);
       assert.equal(await read("/etc/cron.d/skody-adapter"), scheduled);
-      await checked("/fixture/setup", "--schedule", "* * * * *", "--apply");
+      await checked("/fixture/setup", "--snapshot-schedule", localSchedule, "--apply");
+      assert.match(await read("/etc/cron.d/skody-adapter"), /^0 0 31 2 .* --mode delta$/m);
       try {
         await until(
           "scheduled snapshot",

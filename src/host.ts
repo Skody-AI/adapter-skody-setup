@@ -79,7 +79,7 @@ export interface InstallPlan {
   architecture: string;
 }
 
-const utilities = ["ca-certificates", "curl", "util-linux", "cron"];
+const utilities = ["ca-certificates", "curl", "util-linux", "cron", "tzdata"];
 const conflicts = [
   "docker.io",
   "docker-compose",

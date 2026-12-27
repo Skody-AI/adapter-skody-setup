@@ -1,3 +1,4 @@
-# Default invocation every 20 minutes in the VM's configured timezone.
-# Choose the actual schedule with the customer based on ERP load and freshness.
-*/20 * * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run
+# Daily snapshot at 01:00; setup sets the VM timezone from the shop's IANA_TIMEZONE.
+0 1 * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode snapshot
+# Delta execution is controlled by Skody's deltaEnabled flag.
+5,25,45 * * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode delta

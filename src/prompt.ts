@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
+import { timezoneName } from "./config.ts";
 
 export type Prompt = (label: string, fallback?: string, secret?: boolean) => Promise<string>;
 
@@ -7,7 +8,7 @@ export type Prompt = (label: string, fallback?: string, secret?: boolean) => Pro
 export const prompt: Prompt = async (label, fallback, secret = false) => {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     throw new Error(
-      "Interactive input requires a terminal. For unattended --apply, supply --config, --api-key-file and --skody-url; registry access also needs --registry-username and --registry-password-file unless credentials are already installed."
+      "Interactive input requires a terminal. For unattended --apply, supply --config, --api-key-file and --skody-url. Private registries also need --registry-username and --registry-password-file unless credentials are already installed."
     );
   }
   let muted = false;
@@ -33,10 +34,42 @@ export const prompt: Prompt = async (label, fallback, secret = false) => {
   }
 };
 
+// Common US choices; any other named zone can be entered directly in the same prompt.
+const usTimezones = [
+  ["Eastern", "America/New_York"],
+  ["Central", "America/Chicago"],
+  ["Mountain", "America/Denver"],
+  ["Pacific", "America/Los_Angeles"],
+  ["Arizona (Phoenix)", "America/Phoenix"],
+  ["Alaska (Anchorage)", "America/Anchorage"],
+  ["Aleutian Islands (Adak)", "America/Adak"],
+  ["Hawaii", "Pacific/Honolulu"],
+] as const;
+
+/** Validate before asking for SQL settings; only bad entries retry, not cancellation or EOF. */
+export async function promptTimezone(ask: Prompt): Promise<string> {
+  const menu = [
+    "Shop IANA timezone (for ERP timestamps and VM scheduling)",
+    ...usTimezones.map(([label, zone], index) => `  ${index + 1}. ${label} - ${zone}`),
+    "Enter a number or a full IANA timezone (e.g. Europe/London)",
+  ].join("\n");
+  let retry = "";
+  for (;;) {
+    // A fresh VM cannot tell us the customer's shop timezone; require an explicit choice.
+    const answer = (await ask(retry + menu)).trim();
+    const zone = /^\d+$/.test(answer) ? (usTimezones[Number(answer) - 1]?.[1] ?? answer) : answer;
+    try {
+      return timezoneName(zone);
+    } catch {
+      retry = `Invalid timezone. Choose 1-${usTimezones.length} or enter a valid IANA name.\n`;
+    }
+  }
+}
+
 export async function promptConfig(ask: Prompt): Promise<unknown> {
   return {
     version: 1,
-    IANA_TIMEZONE: await ask("Shop IANA timezone", Intl.DateTimeFormat().resolvedOptions().timeZone),
+    IANA_TIMEZONE: await promptTimezone(ask),
     ERP_CONNECTION: {
       provider: "jobboss-sqlserver",
       server: await ask("SQL Server hostname"),

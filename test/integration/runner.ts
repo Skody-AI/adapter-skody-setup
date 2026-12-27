@@ -6,6 +6,7 @@ import { setTimeout as pause } from "node:timers/promises";
 // An ERP-free fixture: exercise the installed Compose mounts and numeric identity.
 // Canonical's extraction, API and retention algorithms have their own tests.
 assert.notEqual(process.getuid!(), 0);
+assert.deepEqual(process.argv.slice(2), ["--mode", "snapshot"]);
 const config = JSON.parse(await readFile("/config/adapter.config.json", "utf8"));
 assert.equal(config.ERP_SCHEMA, "jobboss");
 assert.equal((await readFile("/run/secrets/skody-api-key", "utf8")).trim(), "integration-fixture-key");

@@ -40,12 +40,12 @@ test("zx preserves literal arguments and confines Docker commands to the local d
 test("fresh host plans official Docker and launcher prerequisites", async () => {
   const plan = await inspectHost(host([]));
   assert.equal(plan.dockerRepository, true);
-  for (const name of ["docker-ce", "docker-compose-plugin", "curl", "cron", "util-linux"])
+  for (const name of ["docker-ce", "docker-compose-plugin", "curl", "cron", "util-linux", "tzdata"])
     assert.ok(plan.packages.includes(name));
 });
 
 test("working Docker and Compose are reused without package changes", async () => {
-  const plan = await inspectHost(host(["ca-certificates", "curl", "cron", "util-linux"], true, true));
+  const plan = await inspectHost(host(["ca-certificates", "curl", "cron", "util-linux", "tzdata"], true, true));
   assert.deepEqual(plan.packages, []);
   assert.equal(plan.dockerRepository, false);
 });

@@ -28,6 +28,7 @@ test("rejects malformed runner settings without printing the supplied secret", (
   for (const alter of [
     (value: any) => (value.version = 2),
     (value: any) => (value.IANA_TIMEZONE = "not/a/timezone"),
+    (value: any) => (value.IANA_TIMEZONE = "+01:00"),
     (value: any) => (value.ERP_CONNECTION.port = 65536),
     (value: any) => (value.ERP_CONNECTION.auth.type = "sql-password"),
     (value: any) => (value.ERP_CONNECTION.auth.password = "do-not-log\ninvalid"),
@@ -80,14 +81,23 @@ test("pull policy requires an explicit registry for remote images", () => {
 });
 
 test("interactive SQL configuration hides the password and keeps TLS verification enabled", async () => {
-  const answers = ["America/New_York", "sql.local", "1433", "Production", "CUSTOMER", "reader", "secret-value"];
+  const answers = ["invalid-zone", "2", "sql.local", "1433", "Production", "CUSTOMER", "reader", "secret-value"];
   const hidden: string[] = [];
+  const prompts: string[] = [];
   const config = validateConfig(
-    await promptConfig(async (label, _fallback, secret) => {
+    await promptConfig(async (label, fallback, secret) => {
+      prompts.push(label);
+      if (label.includes("Shop IANA timezone")) {
+        assert.equal(fallback, undefined, "the VM timezone must not silently become the shop timezone");
+        assert.match(label, /VM scheduling/);
+      }
       if (secret) hidden.push(label);
       return answers.shift()!;
     })
   );
+  assert.match(prompts[1], /Invalid timezone/);
+  assert.equal(prompts[2], "SQL Server hostname", "ask for SQL settings only after accepting the timezone");
+  assert.equal(config.IANA_TIMEZONE, "America/Chicago");
   assert.deepEqual(hidden, ["SQL password (hidden)"]);
   assert.equal(config.ERP_CONNECTION.encrypt, true);
   assert.equal(config.ERP_CONNECTION.trustServerCertificate, undefined);

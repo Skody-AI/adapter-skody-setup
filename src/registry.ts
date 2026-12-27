@@ -27,6 +27,19 @@ export async function hasRegistryCredential(directory: string, host: string): Pr
   }
 }
 
+/** Remove stale private-registry credentials before pulling from the now-public registry. */
+export async function logoutRegistry(run: Run, directory: string, host: string, owner: FileOwner): Promise<void> {
+  const path = join(directory, ".docker/config.json");
+  const previous = await readExisting(path);
+  if (previous !== undefined) await installFile(path, previous, 0o600, owner);
+  await checked(run, ["docker", "logout", host], {
+    cwd: directory,
+    env: { DOCKER_CONFIG: join(directory, ".docker") },
+  });
+  const saved = await readExisting(path);
+  if (saved !== undefined) await installFile(path, saved, 0o600, owner);
+}
+
 export async function loginRegistry(
   run: Run,
   directory: string,

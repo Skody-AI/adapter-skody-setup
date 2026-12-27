@@ -10,18 +10,21 @@ import { LauncherDiagnostics } from "./launcher-diagnostics.ts";
 
 interface Dependencies {
   directory?: string;
+  mode?: string;
   env?: NodeJS.ProcessEnv;
   launch?: Launch;
   fetch?: typeof fetch;
 }
 
 /** One cron invocation. This path never prompts, installs packages, or changes configuration. */
-export async function runSnapshot(dependencies: Dependencies = {}): Promise<number> {
+export async function runAdapter(dependencies: Dependencies = {}): Promise<number> {
   if (process.getuid?.() === 0) {
-    throw new Error("Run snapshots as skody-adapter: sudo -u skody-adapter /opt/skody-adapter/run.sh");
+    throw new Error("Run adapters as skody-adapter: sudo -u skody-adapter /opt/skody-adapter/run.sh");
   }
   const directory = resolve(dependencies.directory ?? deploymentDirectory);
   const execute = dependencies.launch ?? launch;
+  const mode = dependencies.mode ?? "snapshot";
+  const label = mode === "delta" ? "Delta" : "Snapshot";
   await preflightDirectory(directory);
   const executionId = randomUUID();
   const startTime = new Date().toISOString();
@@ -38,6 +41,7 @@ export async function runSnapshot(dependencies: Dependencies = {}): Promise<numb
     directory,
     executionId,
     startTime,
+    mode: mode === "snapshot" || mode === "delta" ? mode : undefined,
     consoleFile,
     env: () => env,
     fetch: dependencies.fetch ?? fetch,
@@ -55,6 +59,10 @@ export async function runSnapshot(dependencies: Dependencies = {}): Promise<numb
       RUNNER_UID: String(process.getuid!()),
       RUNNER_GID: String(process.getgid!()),
     };
+    if (mode !== "snapshot" && mode !== "delta") {
+      await diagnostics.report("execution.finished", 2, "--mode must be snapshot or delta.", "arguments");
+      return 2;
+    }
     step = "launcher-lock";
     lock = await open(
       join(directory, "run.lock"),
@@ -69,8 +77,8 @@ export async function runSnapshot(dependencies: Dependencies = {}): Promise<numb
         lockCode === 75 ? "execution.skipped" : "execution.finished",
         lockCode,
         lockCode === 75
-          ? "Another snapshot is running; skipping this invocation."
-          : "Cannot acquire the snapshot launcher lock.",
+          ? "Another adapter execution is running; skipping this invocation."
+          : "Cannot acquire the adapter launcher lock.",
         step
       );
       return lockCode;
@@ -91,14 +99,17 @@ export async function runSnapshot(dependencies: Dependencies = {}): Promise<numb
         options
       );
       if (code !== 0) {
-        await diagnostics.report("execution.finished", code, "Snapshot image pull failed.", step);
+        await diagnostics.report("execution.finished", code, `${label} image pull failed.`, step);
         return code;
       }
     }
     step = "docker";
-    const code = await execute([...compose, "run", "--rm", "--no-deps", "--pull", "never", "-T", "adapter"], options);
+    const code = await execute(
+      [...compose, "run", "--rm", "--no-deps", "--pull", "never", "-T", "adapter", "--mode", mode],
+      options
+    );
     if (code === 0) {
-      await diagnostics.report("launcher.finished", 0, "Snapshot launcher completed.", step);
+      await diagnostics.report("launcher.finished", 0, `${label} launcher completed.`, step);
       return 0;
     }
     if (await diagnostics.finished()) return code;
@@ -106,8 +117,8 @@ export async function runSnapshot(dependencies: Dependencies = {}): Promise<numb
       code === 75 ? "execution.skipped" : "launcher.error",
       code,
       code === 75
-        ? "Another container holds the snapshot data lock; skipping this invocation."
-        : "Snapshot launcher failed; see captured startup output.",
+        ? "Another container holds the adapter data lock; skipping this invocation."
+        : `${label} launcher failed; see captured startup output.`,
       code === 75 ? "container-lock" : step
     );
     return code;
@@ -115,7 +126,7 @@ export async function runSnapshot(dependencies: Dependencies = {}): Promise<numb
     await diagnostics.report(
       step === "docker" ? "launcher.error" : "execution.finished",
       1,
-      "Snapshot launcher failed.",
+      `${label} launcher failed.`,
       step,
       error
     );

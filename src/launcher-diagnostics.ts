@@ -12,6 +12,7 @@ interface Context {
   directory: string;
   executionId: string;
   startTime: string;
+  mode?: "snapshot" | "delta";
   consoleFile: FileHandle;
   env: () => NodeJS.ProcessEnv;
   fetch: typeof fetch;
@@ -55,6 +56,7 @@ export class LauncherDiagnostics {
       const level = event === "execution.skipped" ? "warn" : code === 0 ? "info" : "error";
       const metadata = {
         executionId,
+        ...(this.context.mode ? { mode: this.context.mode } : {}),
         startTime,
         duration: Date.now() - Date.parse(startTime),
         event,

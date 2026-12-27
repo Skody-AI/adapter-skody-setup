@@ -4,12 +4,15 @@ import { serviceUser } from "./account.ts";
 import { installFile, readExisting, type FileOwner } from "./files.ts";
 
 export const cronPath = "/etc/cron.d/skody-adapter";
-export const defaultSchedule = "*/20 * * * *";
+export const defaultSnapshotSchedule = "0 1 * * *";
+// Offset delta starts from the default 01:00 snapshot; long runs still share the overlap lock.
+export const defaultDeltaSchedule = "5,25,45 * * * *";
 
 export interface CronPlan {
   path: string;
   contents: string;
-  schedule: string;
+  snapshotSchedule: string;
+  deltaSchedule: string;
   changes: string[];
 }
 
@@ -69,48 +72,86 @@ export async function inspectCron(options: {
   path: string;
   directory: string;
   owner: FileOwner;
+  snapshotSchedule?: string;
+  deltaSchedule?: string;
+  /** Compatibility alias for the snapshot schedule. */
   schedule?: string;
 }): Promise<CronPlan> {
   const { path, directory, owner } = options;
+  if (
+    options.schedule !== undefined &&
+    options.snapshotSchedule !== undefined &&
+    validateSchedule(options.schedule) !== validateSchedule(options.snapshotSchedule)
+  ) {
+    throw new Error("--schedule and --snapshot-schedule must agree; both configure snapshots.");
+  }
   const current = await readExisting(path);
-  const lines = current === undefined ? [] : current.split(/\r?\n/);
-  const jobs = lines.flatMap((line, index) => {
-    const text = line.trim();
-    if (!text || text.startsWith("#") || /^[A-Za-z_][A-Za-z0-9_]*\s*=/.test(text)) return [];
-    return [{ text, index }];
-  });
-  if (jobs.length > 1) throw new Error(`${path} must contain one runner job. Remove duplicate or unrelated entries.`);
-
+  const lines =
+    current === undefined
+      ? []
+      : current
+          .split(/\r?\n/)
+          .map((line) =>
+            line === "# Delta disabled until the runner and API support incremental publication."
+              ? "# Delta execution is controlled by Skody's deltaEnabled flag."
+              : line
+          );
   const command = `${join(directory, "adapter-skody-setup")} run`;
-  const previous = jobs[0];
-  let existingSchedule: string | undefined;
-  let user: string | undefined;
-  let existingCommand = command;
-  if (previous) {
-    const fields = previous.text.split(/\s+/);
+  const commands = [command, join(directory, "run.sh")];
+  const jobs = lines.flatMap((line, index) => {
+    let text = line.trim();
+    if (!text || /^[A-Za-z_][A-Za-z0-9_]*\s*=/.test(text)) return [];
+    const disabled = text.startsWith("#");
+    if (disabled) text = text.slice(1).trim();
+    const fields = text.split(/\s+/);
     const count = fields[0].startsWith("@") ? 1 : 5;
-    existingSchedule = fields.slice(0, count).join(" ");
-    user = fields[count];
-    existingCommand = fields.slice(count + 1).join(" ");
-    if (![command, join(directory, "run.sh")].includes(existingCommand)) {
+    const invocation = fields.slice(count + 1).join(" ");
+    const mode = invocation.endsWith(" --mode delta") ? "delta" : "snapshot";
+    const base = commands.find((value) => invocation === value || invocation === `${value} --mode ${mode}`);
+    // Preserve timing when upgrading a previously commented delta entry.
+    if (disabled && (!base || mode !== "delta")) return [];
+    if (!base) {
       throw new Error(
-        `${path} must invoke ${command} or ${join(directory, "run.sh")}. Fix the entry before applying setup.`
+        `${path} must invoke ${command} or ${commands[1]}, optionally with --mode snapshot or --mode delta.`
       );
     }
+    return [
+      { index, mode, base, invocation, disabled, schedule: fields.slice(0, count).join(" "), user: fields[count] },
+    ];
+  });
+  for (const mode of ["snapshot", "delta"]) {
+    if (jobs.filter((job) => job.mode === mode).length > 1) {
+      throw new Error(`${path} must contain at most one ${mode} entry. Remove duplicate entries.`);
+    }
   }
-  const schedule = validateSchedule(options.schedule ?? existingSchedule ?? defaultSchedule);
+  const snapshot = jobs.find((job) => job.mode === "snapshot");
+  const delta = jobs.find((job) => job.mode === "delta");
+  const snapshotSchedule = validateSchedule(
+    options.snapshotSchedule ?? options.schedule ?? snapshot?.schedule ?? defaultSnapshotSchedule
+  );
+  const deltaSchedule = validateSchedule(options.deltaSchedule ?? delta?.schedule ?? defaultDeltaSchedule);
 
   const changes: string[] = [];
-  if (!previous) changes.push(`Install cron schedule ${schedule} in ${path} (VM timezone).`);
+  if (!snapshot) changes.push(`Install cron schedule ${snapshotSchedule} for snapshots in ${path} (VM timezone).`);
   else {
-    if (schedule !== existingSchedule) changes.push(`Change cron schedule to ${schedule} (VM timezone).`);
-    if (user !== serviceUser) changes.push(`Run the cron job as ${serviceUser}, replacing ${user}.`);
+    if (snapshotSchedule !== snapshot.schedule)
+      changes.push(`Change cron schedule to ${snapshotSchedule} for snapshots (VM timezone).`);
+    if (snapshot.user !== serviceUser) changes.push(`Run the cron job as ${serviceUser}, replacing ${snapshot.user}.`);
+    if (snapshot.invocation === snapshot.base) changes.push("Make the snapshot cron mode explicit.");
   }
 
-  if (previous && (schedule !== existingSchedule || user !== serviceUser)) {
-    lines[previous.index] = `${schedule} ${serviceUser} ${existingCommand}`;
-  } else if (!previous) {
-    lines.push(`${schedule} ${serviceUser} ${command}`);
+  const snapshotLine = `${snapshotSchedule} ${serviceUser} ${snapshot?.base ?? command} --mode snapshot`;
+  if (snapshot) {
+    if (changes.length) lines[snapshot.index] = snapshotLine;
+  } else lines.push(snapshotLine);
+
+  const deltaLine = `${deltaSchedule} ${serviceUser} ${delta?.base ?? command} --mode delta`;
+  if (!delta) {
+    changes.push(`Install delta cron schedule ${deltaSchedule}; the runner checks Skody's deltaEnabled flag.`);
+    lines.push("# Delta execution is controlled by Skody's deltaEnabled flag.", deltaLine);
+  } else if (delta.disabled || deltaSchedule !== delta.schedule || delta.user !== serviceUser) {
+    changes.push(`${delta.disabled ? "Enable" : "Update"} delta cron schedule ${deltaSchedule} (VM timezone).`);
+    lines[delta.index] = deltaLine;
   }
   const contents = `${lines.join("\n").trimEnd()}\n`;
   if (current !== undefined) {
@@ -120,7 +161,7 @@ export async function inspectCron(options: {
     }
     if (current !== contents && !changes.length) changes.push(`Normalize line endings in ${path}.`);
   }
-  return { path, contents, schedule, changes };
+  return { path, contents, snapshotSchedule, deltaSchedule, changes };
 }
 
 /** Publish a complete root-owned file; cron notices the directory change without a restart. */

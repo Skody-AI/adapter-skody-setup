@@ -29,7 +29,12 @@ test("help works away from a checkout without root or configuration", () => {
   assert.match(result.stdout, /--api-key-file/);
   assert.match(result.stdout, /--apply/);
   assert.match(result.stdout, /--schedule/);
+  assert.match(result.stdout, /--snapshot-schedule/);
+  assert.match(result.stdout, /--delta-schedule/);
+  assert.match(result.stdout, /daily at 01:00/);
   assert.match(result.stdout, /every 20 minutes/);
+  assert.match(result.stdout, /at :05\/:25\/:45/);
+  assert.match(result.stdout, /public image needs no registry credentials/);
   assert.doesNotMatch(result.stdout, /--yes/);
 });
 
@@ -44,7 +49,9 @@ test("version reports Git identity and date without a manual version number", ()
 test("run help works without setup, root, or configuration", () => {
   const result = cli(["run", "--help"]);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /never performs setup/);
+  assert.match(result.stdout, /Never performs setup/);
+  assert.match(result.stdout, /--mode snapshot/);
+  assert.match(result.stdout, /deltaEnabled/);
 });
 
 test("run rejects setup flags instead of provisioning the host", () => {

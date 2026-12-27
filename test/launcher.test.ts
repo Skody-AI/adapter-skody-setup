@@ -3,7 +3,7 @@ import { writeSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import { runSnapshot } from "../src/launcher.ts";
+import { runAdapter } from "../src/launcher.ts";
 import { launch, type Launch } from "../src/launcher-process.ts";
 
 const temporary = resolve(".agent/temp/launcher-tests");
@@ -54,7 +54,7 @@ async function fixture(t: TestContext) {
       }))
     );
   };
-  return { directory, state, commands, uploaded, dependencies, records, run: () => runSnapshot(dependencies) };
+  return { directory, state, commands, uploaded, dependencies, records, run: () => runAdapter(dependencies) };
 }
 
 test("successful runs report one brief launcher record and retain raw console output locally", async (t) => {
@@ -62,7 +62,11 @@ test("successful runs report one brief launcher record and retain raw console ou
   assert.equal(await f.run(), 0);
   assert.equal(await f.run(), 0);
   assert.equal(f.commands.length, 2);
-  assert.ok(f.commands.every(({ args }) => args.join(" ").endsWith("run --rm --no-deps --pull never -T adapter")));
+  assert.ok(
+    f.commands.every(({ args }) =>
+      args.join(" ").endsWith("run --rm --no-deps --pull never -T adapter --mode snapshot")
+    )
+  );
   assert.notEqual(f.commands[0].env.RUNNER_EXECUTION_ID, f.commands[1].env.RUNNER_EXECUTION_ID);
   for (const execution of await f.records()) {
     assert.match(execution.console, /Docker output/);
@@ -71,6 +75,7 @@ test("successful runs report one brief launcher record and retain raw console ou
     assert.equal(record.level, "info");
     assert.equal(record.metadata.event, "launcher.finished");
     assert.equal(record.metadata.executionId, execution.id);
+    assert.equal(record.metadata.mode, "snapshot");
     assert.equal(record.metadata.launcherExitCode, 0);
     assert.ok(record.metadata.duration >= 0);
     assert.equal(record.metadata.output, undefined, "ordinary console lines do not become NDJSON records");
@@ -86,6 +91,32 @@ test("successful runs report one brief launcher record and retain raw console ou
   }
   assert.equal(f.uploaded.length, 2);
   assert.ok(f.uploaded.every(({ init }) => !String(init.body).includes("Docker output")));
+});
+
+test("explicit snapshot mode reaches the container unchanged", async (t) => {
+  const f = await fixture(t);
+  assert.equal(await runAdapter({ ...f.dependencies, mode: "snapshot" }), 0);
+  assert.deepEqual(f.commands[0].args.slice(-3), ["adapter", "--mode", "snapshot"]);
+});
+
+test("delta mode reaches the container, which owns the API enablement check", async (t) => {
+  const f = await fixture(t);
+  f.dependencies.env.RUNNER_PULL_POLICY = "always";
+  assert.equal(await runAdapter({ ...f.dependencies, mode: "delta" }), 0);
+  assert.equal(f.commands.length, 2);
+  assert.deepEqual(f.commands[1].args.slice(-3), ["adapter", "--mode", "delta"]);
+  const [record] = (await f.records())[0].records;
+  assert.match(record.message, /Delta launcher completed/);
+  assert.equal(record.metadata.mode, "delta");
+  assert.equal(record.metadata.event, "launcher.finished");
+  assert.equal(f.uploaded.length, 1);
+});
+
+test("unknown modes fail before Docker without becoming snapshots", async (t) => {
+  const f = await fixture(t);
+  assert.equal(await runAdapter({ ...f.dependencies, mode: "typo" }), 2);
+  assert.equal(f.commands.length, 0);
+  assert.match((await f.records())[0].records[0].message, /--mode must be snapshot or delta/);
 });
 
 test("root invocations stop before creating root-owned run files", async (t) => {
@@ -154,7 +185,7 @@ test("an actual overlapping invocation skips during pull without touching Docker
   const active = f.run();
   try {
     await enteredPull;
-    assert.equal(await f.run(), 75);
+    assert.equal(await runAdapter({ ...f.dependencies, mode: "delta" }), 75);
     assert.equal(f.commands.length, 0);
     const skipped = (await f.records()).flatMap((execution) => execution.records);
     assert.equal(skipped.length, 1);

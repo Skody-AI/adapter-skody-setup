@@ -3,7 +3,7 @@ import { checkPlatform, run } from "./host.ts";
 import { prompt } from "./prompt.ts";
 import { setup } from "./setup.ts";
 import { loadTemplates } from "./templates.ts";
-import { runSnapshot } from "./launcher.ts";
+import { runAdapter } from "./launcher.ts";
 
 declare const BUILD_IDENTITY: { revision: string; builtAt: string; commitDate: string } | undefined;
 // Defined only by the executable compiler; a source bundle must not install the host's runtime binary.
@@ -12,32 +12,39 @@ declare const BUILD_STANDALONE: boolean | undefined;
 const help = `Skody adapter setup — Ubuntu Server 24.04 LTS
 
 Usage: sudo ./adapter-skody-setup [options]
-       sudo -u skody-adapter /opt/skody-adapter/adapter-skody-setup run [--directory <path>]
+       sudo -u skody-adapter /opt/skody-adapter/adapter-skody-setup run [--mode snapshot|delta] [--directory <path>]
 
 By default, inspect the installation and report pending changes without prompts
-or changes. Rerun with --apply to install missing packages, enable Docker/cron at
-boot, and create the service account and deployment files. Existing configuration
+or changes. Rerun with --apply to install missing packages, set the VM timezone from
+the shop's IANA_TIMEZONE, enable Docker/cron at boot, and create the service account
+and deployment files. Existing configuration
 is reused; --apply prompts for missing settings and secrets.
 
   --apply               Apply setup changes; omitted means inspection only
   --config <path>        Import an existing adapter.config.json instead of prompting
   --api-key-file <path>  Read the integration key from a file instead of prompting
-  --skody-url <origin>   Skody HTTPS tenant origin
+  --skody-url <url>      Skody tenant base URL (with https://)
   --image <reference>    Supplied ACR image (default: canonical/runner:stable in Skody ACR)
   --pull-policy <value>  always (default), or never for local build/load workflows
-  --schedule <cron>      Cron schedule; new installations default to every 20 minutes
-  --registry-username <name>       Installation's pull-only ACR token name
+  --snapshot-schedule <cron>       Snapshot schedule (default: daily at 01:00, shop timezone)
+  --delta-schedule <cron>          Delta invocation schedule (default: every 20 minutes, at :05/:25/:45)
+  --schedule <cron>                Compatibility alias for --snapshot-schedule
+  --registry-username <name>       Optional username for a private registry
   --registry-password-file <path> Read its password from a private file
   --version             Show Git revision and build/commit dates
   --help                Show this help
 
-The run command launches one snapshot using installed configuration, with no
-prompts or package installation. The default directory is /opt/skody-adapter.
+The run command defaults to --mode snapshot, using installed configuration with no
+prompts or package installation. Delta invocations check Skody and skip while deltaEnabled is false.
+The default directory is /opt/skody-adapter.
 
-With --apply, setup logs into ACR and verifies an image pull. It preserves configuration and
+With --apply, setup verifies an image pull. The default public image needs no registry credentials.
+It preserves configuration and
 run data, and stops with upgrade instructions if launcher templates are outdated.
 It installs the cron schedule after setup checks succeed; it does not launch an immediate run.
-Existing schedules are preserved unless --schedule is supplied. Mapping is bundled in the image.
+Existing timing is preserved unless explicitly changed. Both cron entries are enabled;
+the server controls whether delta execution is allowed.
+Mapping is bundled in the image.
 `;
 
 try {
@@ -46,17 +53,18 @@ try {
       args: process.argv.slice(3),
       options: {
         directory: { type: "string" },
+        mode: { type: "string" },
         help: { type: "boolean" },
       },
     });
     if (values.help)
       console.log(
-        "Usage: adapter-skody-setup run [--directory /opt/skody-adapter]\nRuns one snapshot; never performs setup."
+        "Usage: adapter-skody-setup run [--mode snapshot|delta] [--directory /opt/skody-adapter]\nNever performs setup. Delta checks Skody's deltaEnabled flag; omitted mode runs a snapshot."
       );
     else {
-      if (process.platform !== "linux") throw new Error("The snapshot launcher requires Linux.");
+      if (process.platform !== "linux") throw new Error("The adapter launcher requires Linux.");
       process.umask(0o077);
-      process.exitCode = await runSnapshot({ directory: values.directory });
+      process.exitCode = await runAdapter({ directory: values.directory, mode: values.mode });
     }
   } else {
     const { values } = parseArgs({
@@ -67,6 +75,8 @@ try {
         image: { type: "string" },
         "pull-policy": { type: "string" },
         schedule: { type: "string" },
+        "snapshot-schedule": { type: "string" },
+        "delta-schedule": { type: "string" },
         "registry-username": { type: "string" },
         "registry-password-file": { type: "string" },
         apply: { type: "boolean", default: false },
@@ -94,6 +104,8 @@ try {
           image: values.image,
           pullPolicy: values["pull-policy"],
           schedule: values.schedule,
+          snapshotSchedule: values["snapshot-schedule"],
+          deltaSchedule: values["delta-schedule"],
           registryUsername: values["registry-username"],
           registryPasswordFile: values["registry-password-file"],
           apply: values.apply,

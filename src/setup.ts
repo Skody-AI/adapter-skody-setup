@@ -10,6 +10,7 @@ import {
   readEnv,
   registryHost,
   tenantOrigin,
+  timezoneName,
   validateConfig,
 } from "./config.ts";
 import {
@@ -27,7 +28,13 @@ import type { Run } from "./host.ts";
 import { promptConfig } from "./prompt.ts";
 import type { Prompt } from "./prompt.ts";
 import type { Templates } from "./templates.ts";
-import { hasRegistryCredential, loginRegistry, registryCredential, type RegistryCredential } from "./registry.ts";
+import {
+  hasRegistryCredential,
+  loginRegistry,
+  logoutRegistry,
+  registryCredential,
+  type RegistryCredential,
+} from "./registry.ts";
 import { inspectSetup } from "./inspection.ts";
 import { cronPath, inspectCron, installCron } from "./cron.ts";
 
@@ -40,6 +47,8 @@ export interface Options {
   registryUsername?: string;
   registryPasswordFile?: string;
   schedule?: string;
+  snapshotSchedule?: string;
+  deltaSchedule?: string;
   apply: boolean;
 }
 
@@ -92,7 +101,9 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
   if (existingKey !== undefined && apiKey(existingKey) !== key)
     throw new Error("A different API key is already installed. Update secrets/skody-api-key explicitly.");
   const originInput =
-    options.skodyUrl ?? env?.SKODY_URL ?? (options.apply ? await ask("Skody HTTPS tenant origin") : undefined);
+    options.skodyUrl ??
+    env?.SKODY_URL ??
+    (options.apply ? await ask("Skody tenant base URL (with https://)") : undefined);
   const origin = originInput === undefined ? undefined : tenantOrigin(originInput);
   const policy = pullPolicy(options.pullPolicy ?? env?.RUNNER_PULL_POLICY ?? "always");
   const suggestedImage = policy === "never" ? "skody-canonical-runner:local" : defaultImage;
@@ -111,12 +122,19 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
   let host: string | undefined;
   let credential: RegistryCredential | undefined;
   let registryCredentialsNeeded = false;
+  let anonymousRegistry = false;
   if (policy === "always") {
     host = registryHost(image);
     log(`Image registry: ${host}`);
-    registryCredentialsNeeded = Boolean(
-      options.registryUsername || options.registryPasswordFile || !(await hasRegistryCredential(directory, host))
-    );
+    anonymousRegistry =
+      host === registryHost(defaultImage) && !options.registryUsername && !options.registryPasswordFile;
+    registryCredentialsNeeded =
+      !anonymousRegistry &&
+      Boolean(
+        options.registryUsername || options.registryPasswordFile || !(await hasRegistryCredential(directory, host))
+      );
+    if (anonymousRegistry)
+      log("The public runner registry supports anonymous pulls; no registry credentials are needed.");
     if (registryCredentialsNeeded) {
       const username = options.registryUsername ?? (options.apply ? await ask("Registry username") : undefined);
       const password = options.registryPasswordFile
@@ -133,12 +151,17 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
   const plan = await inspectHost(run);
   if (policy === "always" && plan.architecture !== "amd64")
     throw new Error("The published runner image currently supports x64 (amd64) hosts only.");
+  const currentTimezone = await checked(run, ["timedatectl", "show", "--property=Timezone", "--value"]);
+  const timezone = config ? timezoneName(config.IANA_TIMEZONE) : undefined;
+  const changeTimezone = timezone !== undefined && timezone !== currentTimezone;
   const rootOwner = dependencies.rootOwner ?? { uid: 0, gid: 0 };
   const cron = await inspectCron({
     path: dependencies.cronPath ?? cronPath,
     directory,
     owner: rootOwner,
     schedule: options.schedule,
+    snapshotSchedule: options.snapshotSchedule,
+    deltaSchedule: options.deltaSchedule,
   });
   const changes = await inspectSetup({
     directory,
@@ -147,12 +170,16 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
     run,
     packages: plan,
     env,
-    registry: host,
+    registry: anonymousRegistry ? undefined : host,
     registryCredentialsNeeded,
   });
   changes.push(...cron.changes);
+  if (changeTimezone) changes.push(`Set VM timezone from ${currentTimezone || "unset (UTC)"} to ${timezone}.`);
   log(`Deployment: ${directory}`);
-  log(`Target cron schedule: ${cron.schedule} (VM timezone), running as ${serviceUser}.`);
+  log(`VM timezone: ${currentTimezone || "unset (UTC)"}. Shop timezone: ${timezone ?? "needs adapter configuration"}.`);
+  const scheduleTimezone = timezone ?? "shop timezone pending";
+  log(`Target snapshot schedule: ${cron.snapshotSchedule} (${scheduleTimezone}), running as ${serviceUser}.`);
+  log(`Delta schedule: ${cron.deltaSchedule} (${scheduleTimezone}); each invocation checks Skody's deltaEnabled flag.`);
   if (changes.length) {
     log("Pending setup changes:");
     for (const change of changes) log(`- ${change}`);
@@ -161,7 +188,10 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
     if (!config) log("Adapter configuration is needed on --apply: supply --config or use the interactive prompts.");
     if (!key) log("Skody API key is needed on --apply: supply --api-key-file or use the hidden prompt.");
     if (!origin) log("Tenant URL is needed on --apply: supply --skody-url or use the interactive prompt.");
-    if (host) log(`Registry authentication and image pull are checked only on --apply (${image}).`);
+    if (host)
+      log(
+        `Image pull${anonymousRegistry ? "" : " and registry authentication"} is checked only on --apply (${image}).`
+      );
     log("Inspection only; no changes made. Rerun with --apply to apply changes.");
     return;
   }
@@ -214,7 +244,10 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
   const dockerOptions = { cwd: directory, env: { DOCKER_CONFIG: join(directory, ".docker") } };
   await checked(serviceRun, ["docker", "--host", "unix:///var/run/docker.sock", "info"], dockerOptions);
   await checked(serviceRun, ["docker", "compose", "version"], dockerOptions);
-  if (host) await loginRegistry(serviceRun, directory, host, credential, account);
+  if (host) {
+    if (anonymousRegistry) await logoutRegistry(serviceRun, directory, host, account);
+    else await loginRegistry(serviceRun, directory, host, credential, account);
+  }
   await checked(
     serviceRun,
     ["docker", "compose", "--env-file", ".env", "--file", "compose.yaml", "config", "--quiet"],
@@ -254,9 +287,14 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
       );
   }
   // Enable future runs only after configuration, service access and image checks succeed.
+  if (changeTimezone) {
+    await checked(run, ["timedatectl", "set-timezone", timezone]);
+  }
   await installCron(cron, rootOwner);
   await checked(run, ["systemctl", "enable", "--now", "cron.service"], { inherit: true });
   log("Setup complete. Configuration and credentials are stored in private files.");
   log(`Run a snapshot explicitly: sudo -u ${serviceUser} ${directory}/run.sh`);
-  log(`Scheduled runs are enabled in ${cron.path}: ${cron.schedule} (VM timezone).`);
+  log(
+    `Schedules enabled in ${cron.path}: snapshot ${cron.snapshotSchedule}; delta ${cron.deltaSchedule} (${timezone}).`
+  );
 }

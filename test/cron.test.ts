@@ -19,21 +19,29 @@ async function fixture(t: TestContext, current?: string) {
   return { options, path };
 }
 
-test("missing schedule is reported without installation and apply installs every 20 minutes", async (t) => {
+const deltaEntry =
+  "# Delta execution is controlled by Skody's deltaEnabled flag.\n" +
+  "5,25,45 * * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode delta\n";
+
+test("fresh setup offsets twenty-minute delta invocations from the daily snapshot start", async (t) => {
   const f = await fixture(t);
   const plan = await inspectCron(f.options);
-  assert.match(plan.changes.join("\n"), /Install cron schedule \*\/20/);
+  assert.match(plan.changes.join("\n"), /Install cron schedule 0 1/);
+  assert.equal(plan.snapshotSchedule, "0 1 * * *");
+  assert.equal(plan.deltaSchedule, "5,25,45 * * * *");
   await assert.rejects(stat(f.path), { code: "ENOENT" });
   await installCron(plan, f.options.owner);
   assert.equal(
     await readFile(f.path, "utf8"),
-    "*/20 * * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run\n"
+    "0 1 * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode snapshot\n" + deltaEntry
   );
   assert.equal((await stat(f.path)).mode & 0o777, 0o644);
 });
 
 test("valid customer timing, comments, environment and wrapper are preserved byte for byte", async (t) => {
-  const current = '# Customer schedule\nMAILTO=""\n15 3 * * mon-fri skody-adapter /opt/skody-adapter/run.sh\n';
+  const current =
+    '# Customer schedule\nMAILTO=""\n15 3 * * mon-fri skody-adapter /opt/skody-adapter/run.sh --mode snapshot\n' +
+    deltaEntry;
   const f = await fixture(t, current);
   const before = await stat(f.path);
   const plan = await inspectCron(f.options);
@@ -51,7 +59,10 @@ test("apply repairs an old root entry and permissions without changing its sched
   assert.match(plan.changes.join("\n"), /permissions/);
   assert.match(await readFile(f.path, "utf8"), /@daily root/);
   await installCron(plan, f.options.owner);
-  assert.equal(await readFile(f.path, "utf8"), "# Retain this\n@daily skody-adapter /opt/skody-adapter/run.sh\n");
+  assert.equal(
+    await readFile(f.path, "utf8"),
+    "# Retain this\n@daily skody-adapter /opt/skody-adapter/run.sh --mode snapshot\n" + deltaEntry
+  );
   assert.equal((await stat(f.path)).mode & 0o777, 0o644);
 });
 
@@ -64,6 +75,65 @@ test("an explicit schedule changes timing only after apply", async (t) => {
   await installCron(plan, f.options.owner);
   assert.match(await readFile(f.path, "utf8"), /^\*\/20/);
   assert.notEqual(Math.floor((await stat(f.path)).mtimeMs / 1000), Math.floor(before.mtimeMs / 1000));
+});
+
+test("legacy twenty-minute invocations remain snapshots when the mode becomes explicit", async (t) => {
+  const current = "*/20 * * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run\n";
+  const f = await fixture(t, current);
+  const plan = await inspectCron(f.options);
+  assert.equal(plan.snapshotSchedule, "*/20 * * * *");
+  assert.equal(await readFile(f.path, "utf8"), current);
+  await installCron(plan, f.options.owner);
+  const installed = await readFile(f.path, "utf8");
+  assert.ok(installed.startsWith(current.trimEnd() + " --mode snapshot\n"));
+  assert.ok(installed.endsWith(deltaEntry));
+  assert.deepEqual((await inspectCron(f.options)).changes, []);
+});
+
+test("each schedule is configurable, persisted and preserved independently", async (t) => {
+  const f = await fixture(t);
+  const plan = await inspectCron({
+    ...f.options,
+    snapshotSchedule: "15 3 * * *",
+    deltaSchedule: "7,27,47 * * * *",
+  });
+  await assert.rejects(stat(f.path), { code: "ENOENT" });
+  await installCron(plan, f.options.owner);
+  const contents = await readFile(f.path, "utf8");
+  assert.match(contents, /^15 3 .* --mode snapshot$/m);
+  assert.match(contents, /^7,27,47 .* --mode delta$/m);
+  assert.equal(contents.split("\n").filter((line) => line && !line.startsWith("#")).length, 2);
+  const preserved = await inspectCron(f.options);
+  assert.deepEqual(preserved.changes, []);
+  assert.equal(preserved.deltaSchedule, "7,27,47 * * * *");
+  const changed = await inspectCron({ ...f.options, deltaSchedule: "*/10 * * * *" });
+  assert.equal(await readFile(f.path, "utf8"), contents);
+  await installCron(changed, f.options.owner);
+  assert.match(await readFile(f.path, "utf8"), /^\*\/10 .* --mode delta$/m);
+  assert.equal(changed.snapshotSchedule, "15 3 * * *");
+});
+
+test("a commented delta entry retains its timing and is activated only on apply", async (t) => {
+  const current =
+    "0 1 * * * skody-adapter /opt/skody-adapter/run.sh --mode snapshot\n" +
+    "# 7,27,47 * * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode delta\n";
+  const f = await fixture(t, current);
+  const plan = await inspectCron(f.options);
+  assert.match(plan.changes.join("\n"), /Enable delta cron schedule/);
+  assert.equal(await readFile(f.path, "utf8"), current);
+  await installCron(plan, f.options.owner);
+  assert.match(await readFile(f.path, "utf8"), /^7,27,47 .* --mode delta$/m);
+  assert.deepEqual((await inspectCron(f.options)).changes, []);
+});
+
+test("invalid delta timing and conflicting snapshot aliases stop before installation", async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(inspectCron({ ...f.options, deltaSchedule: "61 * * * *" }), /Invalid cron schedule/);
+  await assert.rejects(
+    inspectCron({ ...f.options, schedule: "0 1 * * *", snapshotSchedule: "0 2 * * *" }),
+    /must agree/
+  );
+  await assert.rejects(stat(f.path), { code: "ENOENT" });
 });
 
 test("invalid schedules stop before changing the installed job", async (t) => {

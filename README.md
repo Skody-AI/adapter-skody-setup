@@ -5,12 +5,17 @@ snapshot container. The Linux executable includes Bun and the application depend
 the customer host needs no Node or Bun installation or source checkout.
 
 By default, setup inspects the installation and reports pending changes without
-prompts or changes. Rerun with `--apply` to install missing packages, enable Docker and cron at boot, and create the
-deployment files under `/opt/skody-adapter`. It configures pull-only ACR access and
-verifies the first image pull when applying. Applying again preserves configuration and run data.
-After those checks succeed, setup installs `/etc/cron.d/skody-adapter` to run every
-20 minutes (`*/20 * * * *`) by default. Existing schedules are preserved; use
-`--schedule "<cron expression>"` to change the timing explicitly.
+prompts or changes. Rerun with `--apply` to install missing packages, set the VM timezone from
+the shop's `IANA_TIMEZONE`, enable Docker and cron at boot, and create the
+deployment files under `/opt/skody-adapter`. It verifies the first image pull when applying;
+the default public runner image needs no registry credentials. Applying again preserves configuration and run data.
+After those checks succeed, setup installs `/etc/cron.d/skody-adapter` with a daily
+snapshot at 01:00 (`0 1 * * *`) in the shop's timezone. A separate delta entry defaults
+to minutes 5, 25, and 45 (`5,25,45 * * * *`), keeping a 20-minute interval without
+starting at the same time as the 01:00 snapshot. Each delta invocation checks Skody's
+`deltaEnabled` flag and records a successful skip while it is false, without reading ERP data.
+Existing snapshot cron expressions are preserved. Use `--snapshot-schedule "<cron expression>"`
+to change it; `--schedule` remains an alias. `--delta-schedule` changes only the delta entry.
 Setup also installs its executable at `/opt/skody-adapter/adapter-skody-setup`.
 Its TypeScript `run` command owns the host launcher; `run.sh` only invokes it.
 Inspection uses root to read private configuration; applying uses root to provision the host.
@@ -32,8 +37,14 @@ Set-VM -Name "SkodyAdapter" -AutomaticStartAction Start -AutomaticStopAction Shu
 ```
 
 See [Hyper-V Set-VM](https://learn.microsoft.com/en-us/powershell/module/hyper-v/set-vm).
-Keep the VM clock synchronized. Cron uses the VM's timezone; the ERP mapping
-timezone describes source timestamps and can differ from the schedule timezone.
+Keep the VM clock synchronized. A fresh Ubuntu Server VM usually uses UTC; Hyper-V
+clock synchronization does not copy the Windows host's timezone. Setup uses the
+shop's `IANA_TIMEZONE` from the imported JSON or an explicit prompt to configure the
+VM timezone on `--apply`. Inspection shows the current and target zones first.
+This is a VM-wide setting and changes scheduling for every cron job on the VM.
+Cron then uses shop-local time and the zone's daylight-saving rules, without manual
+UTC conversions. The runner also requires the bundled mapping timezone to agree
+with the shop configuration.
 The VM supplies any required VPN route to the ERP and outbound HTTPS to Skody and
 the registry. Setup enables Docker and cron at boot after checking prerequisites.
 
@@ -51,12 +62,19 @@ sudo ./adapter-skody-setup-linux-x64
 sudo ./adapter-skody-setup-linux-x64 --apply
 ```
 
-With `--apply`, setup asks for missing shop IANA timezone, SQL hostname, port, database, Windows
-domain and username, SQL password, Skody integration API key, tenant URL, and
-registry token username/password. Secret input is hidden. SQL encryption and
+With `--apply`, setup asks for missing shop IANA timezone (with no inherited VM default), SQL hostname, port, database, Windows
+domain and username, SQL password, Skody integration API key, and tenant URL.
+Custom private registries also prompt for a registry username/password. Secret input is hidden. SQL encryption and
 certificate verification are enabled by default.
 
-Inspection checks installed packages, the service account and Docker group,
+The timezone prompt offers eight common US choices: Eastern, Central, Mountain,
+Pacific, Phoenix, Anchorage, Adak, and Honolulu. Enter a menu number or type any
+supported [IANA timezone name](https://data.iana.org/time-zones/tzdb/zone1970.tab),
+such as `Europe/London`. Blank or invalid entries repeat the timezone prompt before
+asking for SQL credentials. No timezone is selected by default. Imported JSON is
+validated directly; an invalid file stops setup without prompting for replacements.
+
+Inspection checks installed packages, the VM timezone against the shop configuration, the service account and Docker group,
 Docker/cron startup and active state, the installed cron entry, deployment files and permissions, configured
 UID/GID, and whether the installed executable matches this release. It validates
 configuration syntax but does not log in, pull images, contact SQL or Skody, inspect
@@ -70,9 +88,9 @@ before cron is installed and makes no host changes. Five time fields support
 numbers, month/weekday names, lists, ranges, and steps; standard `@daily`-style
 nicknames are also accepted. Other system/user crontabs are not managed.
 
-Skody supplies the tenant URL, integration API key, and a separate pull-only ACR
-credential for this installation. The default image is
-`skodypublicacr.azurecr.us/canonical/runner:stable`. The customer supplies the
+Skody supplies the tenant URL and integration API key. The default image is
+`skodypublicacr.azurecr.us/canonical/runner:stable` and can be pulled anonymously.
+No registry account, token, or password is needed for that image. The customer supplies the
 ERP credentials and connectivity. Establish any required VPN on the VM before
 running snapshots; setup does not configure Hyper-V, networking, or VPN access.
 
@@ -90,16 +108,14 @@ as the runner. Other sections, including `VPN`, are preserved. See
 [the example](templates/adapter.config.example.json). Existing VPN settings are
 not interpreted by setup or the runner.
 
-For unattended setup, supply files for configuration, the integration key, and the
-registry password. Keep the input files private; their contents include credentials.
+For unattended setup, supply files for configuration and the integration key.
+Keep the input files private; their contents include credentials.
 
 ```sh
 sudo ./adapter-skody-setup-linux-x64 \
   --config ./adapter.config.json \
   --api-key-file ./integration-key \
-  --skody-url https://customer.example.invalid \
-  --registry-username customer-installation-token \
-  --registry-password-file ./registry-password
+  --skody-url https://customer.example.invalid
 # Rerun the same command with --apply to install.
 ```
 
@@ -125,7 +141,7 @@ credential options. `always` is the default; published images currently require 
 | `adapter-skody-setup`          | Installed executable, including Bun and launcher                   | root, `0755`          |
 | `config/`, `secrets/`, `data/` | Private configuration and persistent run data                      | skody-adapter, `0700` |
 | `.docker/`                     | Deployment-specific Docker client settings                         | skody-adapter, `0700` |
-| `.docker/config.json`          | Docker registry authentication, host only                          | skody-adapter, `0600` |
+| `.docker/config.json`          | Optional Docker client settings and private-registry credentials   | skody-adapter, `0600` |
 | `run.lock`                     | Shared setup/launcher lock                                         | skody-adapter, `0600` |
 
 The active schedule is `/etc/cron.d/skody-adapter`, owned by root with mode `0644`.
@@ -152,7 +168,8 @@ an active invocation keeps its original executable.
 
 ## First snapshot and scheduling
 
-With `RUNNER_PULL_POLICY=always`, setup with `--apply` logs in and pulls before reporting success.
+With `RUNNER_PULL_POLICY=always`, setup with `--apply` pulls before reporting success.
+The public runner image needs no login; custom private registries use supplied or saved credentials.
 Each scheduled invocation pulls again while holding the deployment lock. A failed
 pull or five-minute timeout records a startup failure and stops; cached images are
 never used after a failed pull. With `never`, build or load the image yourself;
@@ -163,12 +180,12 @@ succeed. It does not contact the ERP or Skody API or launch an immediate run.
 To verify a run before the next scheduled invocation:
 
 ```sh
-sudo -u skody-adapter /opt/skody-adapter/run.sh
+sudo -u skody-adapter /opt/skody-adapter/run.sh --mode snapshot
 sudo ls -lt /opt/skody-adapter/data/runs/
 ```
 
 The equivalent direct command is
-`sudo -u skody-adapter /opt/skody-adapter/adapter-skody-setup run`. It reads the installed `.env`,
+`sudo -u skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode snapshot`. It reads the installed `.env`,
 uses the existing lock across pull and execution, captures console output, and
 writes/uploads launcher diagnostics as NDJSON. Success produces one brief completion
 record with execution ID and duration; overlap produces one brief skip record.
@@ -186,32 +203,63 @@ A real run publishes data to the configured tenant. Check that execution's
 schedule, use the same inspect/apply flow:
 
 ```sh
-sudo /opt/skody-adapter/adapter-skody-setup --schedule "*/20 * * * *"
-sudo /opt/skody-adapter/adapter-skody-setup --schedule "*/20 * * * *" --apply
+sudo /opt/skody-adapter/adapter-skody-setup --snapshot-schedule "0 1 * * *" --delta-schedule "5,25,45 * * * *"
+sudo /opt/skody-adapter/adapter-skody-setup --snapshot-schedule "0 1 * * *" --delta-schedule "5,25,45 * * * *" --apply
 timedatectl
 ```
 
-The default is every 20 minutes in the VM's timezone. Scheduling invokes the runner;
-snapshot/delta selection is outside setup. Overlapping invocations skip
-immediately. Verify the next scheduled execution after a VM reboot. Configure
-Hyper-V VM automatic startup separately on the Windows host.
-Valid customer timing, comments, and environment lines are preserved. Setup repairs
-an old `root` job to use `skody-adapter`. Invalid schedules, duplicate jobs, and
+The schedule selects the operation by passing `--mode`; no API call chooses the mode.
+Setup applies the shop timezone before installing the cron entries. If setting the
+timezone fails, setup stops without installing or enabling the proposed schedule.
+The installed cron file has two active entries:
+
+```cron
+0 1 * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode snapshot
+# Delta execution is controlled by Skody's deltaEnabled flag.
+5,25,45 * * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode delta
+```
+
+Omitting `--mode` still runs a snapshot. A delta invocation pulls and starts the same
+container, then calls `GET /api/integrations/canonical/v1/config` with the integration
+API key. The server currently returns `{"deltaEnabled":false}` for every tenant.
+The container records `execution.skipped` with reason `delta_disabled` and exits `0`.
+Unavailable or invalid responses fail the run; they never trigger a snapshot.
+A future `true` response also fails with this image until delta processing is implemented.
+`IANA_TIMEZONE` stays in local `adapter.config.json`; the API only returns the delta flag.
+Both modes share the deployment, data directories, and overlap locks. Overlapping
+invocations skip immediately. Delta's server-owned checkpoint and ingestion API are
+separate follow-up work.
+Verify the next scheduled execution after a VM reboot. Configure Hyper-V VM automatic
+startup separately on the Windows host.
+Valid customer cron expressions, comments, and environment lines are preserved. Setup repairs
+an old `root` job to use `skody-adapter` and adds `--mode snapshot` to legacy entries.
+An existing twenty-minute schedule remains twenty-minute snapshots until explicitly changed.
+Invalid schedules, duplicate entries for one mode, and
 unexpected commands stop setup for correction; supported commands are the installed
 executable's `run` command and the existing `run.sh` wrapper. Syntax validation
 does not guarantee a calendar expression will ever match (for example, February 31).
-To pause scheduling, comment out the entry; inspection will report the missing active
-job, and a subsequent `--apply` will enable the default schedule unless `--schedule` is supplied.
+To pause snapshots, comment out their entry; inspection will report the missing active
+job, and a subsequent `--apply` will enable the daily default unless a snapshot schedule is supplied.
 
 ## Credentials and upgrades
 
-Docker authentication persists in `/opt/skody-adapter/.docker/config.json` for
-unattended cron runs. It is separate from `secrets/skody-api-key`, is never mounted
-in the container, and must remain private. Docker's default storage is reversible
-encoding, not encryption. Remove the input password file after secure handoff.
-Reruns reuse installed Docker credentials. To rotate, obtain a replacement from
-Skody and rerun setup with `--registry-username` and `--registry-password-file`, then add `--apply`;
-only Docker authentication changes. Verify setup's pull before Skody revokes the old password.
+Deploy the server's `/config` endpoint first, then release the runner image with
+the delta flag check, then upgrade setup. Older servers/images cannot perform this check.
+Setup upgrades preserve the installed image reference and existing snapshot cron expression.
+Applying enables a previously commented delta entry, preserving its schedule, so the
+container can check the server flag. The server currently keeps delta processing disabled.
+Applying a timezone correction changes that expression's UTC execution time to match
+the shop's local time. Review the reported timezone change before applying an upgrade.
+
+For the public runner registry, `--apply` removes previously saved Docker login credentials
+before pulling anonymously. Omit the registry credential flags when upgrading an old installation.
+Expired credentials can otherwise interfere with anonymous access. The Skody integration API key
+is still required for tenant access and remains in `secrets/skody-api-key`.
+
+For a custom private registry, supply `--registry-username` and `--registry-password-file`.
+Docker authentication persists in `/opt/skody-adapter/.docker/config.json` for unattended cron runs.
+The file is never mounted in the container and remains private. Reruns reuse installed private-registry
+credentials; supplying replacement credentials updates Docker authentication after `--apply`.
 
 For an existing deployment, stop `cron.service` temporarily and wait for the active run
 (this pauses other cron jobs on this VM too). Keep the installed cron entry so setup
@@ -240,7 +288,7 @@ installations must explicitly change `ADAPTER_IMAGE` and `RUNNER_PULL_POLICY` in
 
 To pin or roll back one deployment,
 edit `.env` to use a supplied `sha-<12>` image tag. Keep `RUNNER_PULL_POLICY=always`
-to authenticate and check availability each run. Images are retained; check
+to check availability each run. Images are retained; check
 `docker system df` and remove unused versions deliberately.
 
 ## Docker installation
@@ -295,7 +343,8 @@ then installs Docker and Compose using the packaged
 installer, checks private file ownership, runs a fixture adapter through Compose,
 checks overlap and failure diagnostics, migrates old files and root cron entries, and verifies services
 and an actual setup-configured cron invocation after restarting the container. It also
-checks schedule validation and that inspection never installs the proposed schedule.
+checks schedule validation, shop timezone configuration and reboot persistence,
+and that inspection never changes the timezone or installs the proposed schedule.
 The fixture checks shared-file cleanup permissions;
 canonical's actual ERP extraction and retention rules remain covered in canonical.
 
