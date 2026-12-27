@@ -5,12 +5,12 @@ import { join, resolve } from "node:path";
 import { setup } from "../src/setup.ts";
 import type { Options } from "../src/setup.ts";
 import type { Run } from "../src/host.ts";
-import { loadTemplates } from "../src/templates.ts";
+import { loadTemplates, renderTemplates } from "../src/templates.ts";
 import { runnerColorArgs } from "../src/console-color.ts";
 
 const temporary = resolve(".agent/temp/tests");
 await mkdir(temporary, { recursive: true });
-const templates = await loadTemplates();
+const templates = renderTemplates(await loadTemplates(), "main");
 
 function remoteOptions(f: Awaited<ReturnType<typeof fixture>>): Options {
   return {
@@ -53,7 +53,7 @@ async function fixture() {
       state.timezone = args[2];
       return { code: 0, stdout: "" };
     }
-    if (args[0] === "id" && args[1] === "--groups") return { code: 0, stdout: "skody-adapter docker" };
+    if (args[0] === "id" && args[1] === "--groups") return { code: 0, stdout: "skody-adapter-main docker" };
     if (args[0] === "id")
       return { code: 0, stdout: String(args[1] === "--user" ? process.getuid!() : process.getgid!()) };
     if (args[0] === "dpkg") return { code: 0, stdout: "amd64" };
@@ -81,6 +81,7 @@ async function fixture() {
     return { code: 0, stdout: "" };
   };
   const options: Options = {
+    instance: "main",
     config: source,
     apiKeyFile: key,
     skodyUrl: "https://tenant.example.com",
@@ -137,18 +138,18 @@ test("sets up private files, enables services, and never starts the snapshot", a
       await readFile(join(f.directory, ".env"), "utf8"),
       new RegExp(`RUNNER_UID=${process.getuid!()}\nRUNNER_GID=${process.getgid!()}`)
     );
-    assert.match(await readFile(join(f.directory, "cron.example"), "utf8"), /\* skody-adapter \/opt/);
-    assert.ok(f.commands.some((args) => args.join(" ") === "usermod --append --groups docker skody-adapter"));
+    assert.match(await readFile(join(f.directory, "cron.example"), "utf8"), /\* skody-adapter-main \/opt/);
+    assert.ok(f.commands.some((args) => args.join(" ") === "usermod --append --groups docker skody-adapter-main"));
     const dockerCommands = f.commands.filter(
       (args) => args.includes("docker") && ["info", "inspect", "config"].some((operation) => args.includes(operation))
     );
     assert.ok(dockerCommands.length >= 3);
-    assert.ok(dockerCommands.every((args) => args.slice(0, 4).join(" ") === "runuser --user skody-adapter --"));
+    assert.ok(dockerCommands.every((args) => args.slice(0, 4).join(" ") === "runuser --user skody-adapter-main --"));
     for (const service of ["docker.service", "cron.service"])
       assert.ok(f.commands.some((args) => args.join(" ") === `systemctl enable --now ${service}`));
     const cron = await readFile(f.dependencies.cronPath, "utf8");
-    assert.match(cron, /^0 1 \* \* \* skody-adapter .* --mode snapshot$/m);
-    assert.match(cron, /^5,25,45 \* \* \* \* skody-adapter .* --mode delta$/m);
+    assert.match(cron, /^\* \* \* \* \* skody-adapter-main .* --mode snapshot --scheduled$/m);
+    assert.match(cron, /^\* \* \* \* \* skody-adapter-main .* --mode delta --scheduled$/m);
     assert.ok(f.commands.some((args) => args.includes("config") && args.includes("--quiet")));
     assert.ok(!f.commands.some((args) => args.includes("pull") || args.includes("crontab")));
     const check = f.commands.find((args) => args.includes("--check"));
@@ -182,13 +183,28 @@ test("reruns preserve secrets, extensions, custom templates and run data while f
     await writeFile(join(f.directory, "cron.example"), "operator's schedule\n");
     await chmod(join(f.directory, "secrets/skody-api-key"), 0o644);
     await writeFile(f.dependencies.executable, "updated executable");
-    await setup({ apply: true }, f.dependencies);
+    await setup({ instance: "main", apply: true }, f.dependencies);
     assert.equal(await readFile(join(f.directory, "config/adapter.config.json"), "utf8"), config);
     assert.equal(await readFile(join(f.directory, "data/keep"), "utf8"), "retained");
     assert.equal(await readFile(join(f.directory, "adapter-skody-setup"), "utf8"), "updated executable");
     assert.equal(await readFile(join(f.directory, "cron.example"), "utf8"), "operator's schedule\n");
     assert.equal((await stat(join(f.directory, "secrets/skody-api-key"))).mode & 0o777, 0o600);
   } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("new shared instance parents remain traversable under setup's private umask", async () => {
+  const f = await fixture();
+  const previous = process.umask(0o077);
+  try {
+    const directory = join(f.root, "new-parent", "instances", "main");
+    await setup(f.options, { ...f.dependencies, directory });
+    for (const path of [join(f.root, "new-parent"), join(f.root, "new-parent", "instances"), directory])
+      assert.equal((await stat(path)).mode & 0o777, 0o755);
+    assert.equal((await stat(join(directory, "secrets"))).mode & 0o777, 0o700);
+  } finally {
+    process.umask(previous);
     await rm(f.root, { recursive: true });
   }
 });
@@ -222,7 +238,7 @@ test("migration refreshes only runtime IDs while retaining settings, run artifac
     await mkdir(join(f.directory, "data/runs/old"), { recursive: true });
     await writeFile(join(f.directory, "data/runs/old/console.log"), "old startup failure\n");
     const lock = await stat(join(f.directory, "run.lock"));
-    await setup({ apply: true }, f.dependencies);
+    await setup({ instance: "main", apply: true }, f.dependencies);
     const updated = await readFile(join(f.directory, ".env"), "utf8");
     assert.match(updated, /RUNNER_RETENTION_DAYS=14/);
     assert.match(updated, /# Customer comment/);
@@ -248,7 +264,7 @@ test("inspection with supplied inputs leaves packages and filesystem untouched",
     await setup({ ...f.options, apply: false }, f.dependencies);
     assert.equal(f.installs(), 0);
     assert.equal(f.state.timezone, "UTC");
-    assert.match(f.logs.join("\n"), /Set VM timezone from UTC to America\/New_York/);
+    assert.match(f.logs.join("\n"), /Facility timezone: America\/New_York/);
     assert.match(f.logs.join("\n"), /Target snapshot schedule: 0 1 \* \* \* \(America\/New_York\)/);
     assert.ok(!f.commands.some((args) => args[0] === "timedatectl" && args[1] === "set-timezone"));
     await assert.rejects(stat(f.directory), { code: "ENOENT" });
@@ -257,49 +273,32 @@ test("inspection with supplied inputs leaves packages and filesystem untouched",
   }
 });
 
-test("apply sets the shop timezone before scheduling and reruns do not change it again", async () => {
+test("apply stores facility scheduling without changing the host timezone", async () => {
   const f = await fixture();
   try {
     await setup(f.options, f.dependencies);
-    assert.equal(f.state.timezone, "America/New_York");
-    const timezoneCommand = f.commands.findIndex(
-      (args) => args.join(" ") === "timedatectl set-timezone America/New_York"
-    );
-    const cronCommand = f.commands.findIndex((args) => args.join(" ") === "systemctl enable --now cron.service");
-    assert.ok(timezoneCommand >= 0 && timezoneCommand < cronCommand);
-    f.commands.length = 0;
-    await setup({ apply: true }, f.dependencies);
+    assert.equal(f.state.timezone, "UTC");
+    assert.equal(JSON.parse(await readFile(join(f.directory, "schedule.json"), "utf8")).timezone, "America/New_York");
+    await setup({ instance: "main", apply: true }, f.dependencies);
     assert.ok(!f.commands.some((args) => args.includes("set-timezone")));
   } finally {
     await rm(f.root, { recursive: true });
   }
 });
 
-test("imported timezone aliases are normalized for the VM without changing the customer's JSON", async () => {
+test("imported timezone aliases are normalized for scheduling without changing the customer's JSON", async () => {
   const f = await fixture();
   try {
     const config = JSON.parse(await readFile(f.source, "utf8"));
     config.IANA_TIMEZONE = "america/new_york";
     await writeFile(f.source, JSON.stringify(config));
     await setup(f.options, f.dependencies);
-    assert.equal(f.state.timezone, "America/New_York");
+    assert.equal(f.state.timezone, "UTC");
+    assert.equal(JSON.parse(await readFile(join(f.directory, "schedule.json"), "utf8")).timezone, "America/New_York");
     assert.equal(
       JSON.parse(await readFile(join(f.directory, "config/adapter.config.json"), "utf8")).IANA_TIMEZONE,
       "america/new_york"
     );
-  } finally {
-    await rm(f.root, { recursive: true });
-  }
-});
-
-test("failure to set the timezone prevents cron installation and reports setup failure", async () => {
-  const f = await fixture();
-  try {
-    f.state.timezoneFails = true;
-    await assert.rejects(setup(f.options, f.dependencies), /timedatectl set-timezone/);
-    await assert.rejects(stat(f.dependencies.cronPath), { code: "ENOENT" });
-    assert.ok(!f.commands.some((args) => args.join(" ") === "systemctl enable --now cron.service"));
-    assert.doesNotMatch(f.logs.join("\n"), /Setup complete/);
   } finally {
     await rm(f.root, { recursive: true });
   }
@@ -315,12 +314,12 @@ test("inspection on a fresh host reports missing setup without asking for inputs
       if (args[0] === "dpkg-query" && args.at(-1) === "cron") return Promise.resolve({ code: 1, stdout: "" });
       return f.dependencies.run(args, options);
     };
-    await setup({ apply: false }, { ...f.dependencies, run });
+    await setup({ instance: "main", apply: false }, { ...f.dependencies, run });
     assert.equal(f.installs(), 0);
     await assert.rejects(stat(f.directory), { code: "ENOENT" });
     const output = f.logs.join("\n");
     assert.match(output, /Install missing packages: cron/);
-    assert.match(output, /Create the skody-adapter service account/);
+    assert.match(output, /Create the skody-adapter-main service account/);
     assert.match(output, /Enable docker.service at boot/);
     assert.match(output, /Start cron.service/);
     assert.match(output, /Adapter configuration is needed/);
@@ -344,7 +343,7 @@ test("inspection reports a configured installation without rewriting files or in
     const cronBefore = await stat(f.dependencies.cronPath);
     f.logs.length = 0;
     f.commands.length = 0;
-    await setup({ apply: false }, f.dependencies);
+    await setup({ instance: "main", apply: false }, f.dependencies);
     assert.ok(f.logs.includes("No local setup changes needed."));
     assert.equal(f.installs(), 1);
     const after = await Promise.all(paths.map((path) => stat(join(f.directory, path))));
@@ -379,17 +378,17 @@ test("inspection reports permission, identity, executable and group repairs with
     await writeFile(f.dependencies.executable, "new executable");
     f.logs.length = 0;
     const run: Run = (args, options) => {
-      if (args[0] === "id" && args[1] === "--groups") return Promise.resolve({ code: 0, stdout: "skody-adapter" });
+      if (args[0] === "id" && args[1] === "--groups") return Promise.resolve({ code: 0, stdout: "skody-adapter-main" });
       if (args[0] === "systemctl" && args[1] === "is-enabled")
         return Promise.resolve({ code: 0, stdout: "enabled-runtime" });
       return f.dependencies.run(args, options);
     };
-    await setup({ apply: false }, { ...f.dependencies, run });
+    await setup({ instance: "main", apply: false }, { ...f.dependencies, run });
     const output = f.logs.join("\n");
     assert.match(output, /Repair ownership or permissions: .*secrets\/skody-api-key/);
     assert.match(output, /Update RUNNER_UID and RUNNER_GID/);
     assert.match(output, /Replace the installed setup executable/);
-    assert.match(output, /Add skody-adapter to the docker group/);
+    assert.match(output, /Add skody-adapter-main to the docker group/);
     assert.match(output, /Enable docker.service at boot/);
     assert.doesNotMatch(output, /secret-api-key|secret-sql-password/);
     assert.equal((await stat(key)).mode & 0o777, 0o644);
@@ -420,7 +419,7 @@ test("invalid JSON and missing unattended inputs fail before host changes", asyn
   try {
     await writeFile(f.source, "not JSON");
     await assert.rejects(setup(f.options, f.dependencies), /valid JSON/);
-    await assert.rejects(setup({ apply: true }, f.dependencies), /Missing input/);
+    await assert.rejects(setup({ instance: "main", apply: true }, f.dependencies), /Missing input/);
     assert.deepEqual(f.commands, []);
     assert.equal(f.installs(), 0);
   } finally {
@@ -485,7 +484,7 @@ test("public runner setup pulls anonymously without asking for registry credenti
     assert.deepEqual(f.commands[logout], [
       "runuser",
       "--user",
-      "skody-adapter",
+      "skody-adapter-main",
       "--",
       "docker",
       "logout",
@@ -511,10 +510,10 @@ test("public inspection leaves old credentials untouched and apply removes them 
     const old = JSON.stringify({ auths: { "skodypublicacr.azurecr.us": { auth: "obsolete-fixture" } } });
     await writeFile(path, old);
     f.commands.length = 0;
-    await setup({ apply: false }, f.dependencies);
+    await setup({ instance: "main", apply: false }, f.dependencies);
     assert.equal(await readFile(path, "utf8"), old);
     assert.ok(!f.commands.some((args) => args.includes("logout")));
-    await setup({ apply: true }, f.dependencies);
+    await setup({ instance: "main", apply: true }, f.dependencies);
     assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { auths: {} });
     assert.equal((await stat(path)).mode & 0o777, 0o600);
     assert.ok(
@@ -546,7 +545,7 @@ for (const code of [1, 75, 124]) {
         if (!args.includes("--check")) return f.dependencies.run(args, options);
         assert.equal(options?.inherit, true);
         assert.equal(options?.env?.DOCKER_CONFIG, join(f.directory, ".docker"));
-        assert.deepEqual(args.slice(0, 4), ["runuser", "--user", "skody-adapter", "--"]);
+        assert.deepEqual(args.slice(0, 4), ["runuser", "--user", "skody-adapter-main", "--"]);
         return Promise.resolve({ code, stdout: "" });
       };
       await assert.rejects(setup(f.options, { ...f.dependencies, run }), new RegExp(`exit ${code}`));
@@ -567,7 +566,10 @@ test("a failed health check preserves the existing schedule on rerun", async () 
     const before = await readFile(f.dependencies.cronPath, "utf8");
     const run: Run = (args, options) =>
       args.includes("--check") ? Promise.resolve({ code: 1, stdout: "" }) : f.dependencies.run(args, options);
-    await assert.rejects(setup({ apply: true, snapshotSchedule: "*/5 * * * *" }, { ...f.dependencies, run }), /exit 1/);
+    await assert.rejects(
+      setup({ instance: "main", apply: true, snapshotSchedule: "*/5 * * * *" }, { ...f.dependencies, run }),
+      /exit 1/
+    );
     assert.equal(await readFile(f.dependencies.cronPath, "utf8"), before);
   } finally {
     await rm(f.root, { recursive: true });
@@ -587,7 +589,7 @@ test("private ACR setup passes the password through stdin, secures Docker config
     assert.deepEqual(f.commands[login], [
       "runuser",
       "--user",
-      "skody-adapter",
+      "skody-adapter-main",
       "--",
       "docker",
       "login",
@@ -620,11 +622,14 @@ test("reruns reuse Docker credentials and explicit rotation replaces only Docker
     await setup(remoteOptions(f), f.dependencies);
     const config = await readFile(join(f.directory, "config/adapter.config.json"), "utf8");
     await chmod(join(f.directory, ".docker/config.json"), 0o644);
-    await setup({ apply: true }, f.dependencies);
+    await setup({ instance: "main", apply: true }, f.dependencies);
     assert.equal(f.inputs.length, 1);
     assert.equal((await stat(join(f.directory, ".docker/config.json"))).mode & 0o777, 0o600);
     await writeFile(f.password, "replacement-secret\n");
-    await setup({ apply: true, registryUsername: "install-01", registryPasswordFile: f.password }, f.dependencies);
+    await setup(
+      { instance: "main", apply: true, registryUsername: "install-01", registryPasswordFile: f.password },
+      f.dependencies
+    );
     assert.deepEqual(f.inputs, ["secret-registry-password\n", "replacement-secret\n"]);
     assert.equal(await readFile(join(f.directory, "config/adapter.config.json"), "utf8"), config);
     assert.equal(await readFile(join(f.directory, "secrets/skody-api-key"), "utf8"), "secret-api-key\n");
@@ -688,7 +693,7 @@ test("stale launchers require explicit migration before host changes", async () 
   try {
     await setup(f.options, f.dependencies);
     await writeFile(join(f.directory, "run.sh"), "old local-only launcher\n");
-    await assert.rejects(setup({ apply: true }, f.dependencies), /Pause the schedule/);
+    await assert.rejects(setup({ instance: "main", apply: true }, f.dependencies), /Pause the schedule/);
     assert.equal(f.installs(), 1);
     assert.equal(await readFile(join(f.directory, "run.sh"), "utf8"), "old local-only launcher\n");
   } finally {

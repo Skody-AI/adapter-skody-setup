@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { instanceSettings } from "./instances.ts";
 
 // Setup owns all host deployment templates and embeds them in its executable.
 export const templateNames = [
@@ -21,5 +22,18 @@ export async function loadTemplates(): Promise<Templates> {
         await readFile(new URL(`../templates/${name}`, import.meta.url), "utf8"),
       ])
     )
+  ) as Templates;
+}
+
+export function renderTemplates(templates: Templates, name: string): Templates {
+  const instance = instanceSettings(name);
+  return Object.fromEntries(
+    Object.entries(templates).map(([file, text]) => [
+      file,
+      text
+        .replaceAll("{{INSTANCE}}", instance.name)
+        .replaceAll("{{DIRECTORY}}", instance.directory)
+        .replaceAll("{{SERVICE_USER}}", instance.serviceUser),
+    ])
   ) as Templates;
 }

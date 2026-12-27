@@ -1,4 +1,4 @@
-name: skody-adapter
+name: skody-adapter-{{INSTANCE}}
 services:
   adapter:
     image: ${ADAPTER_IMAGE:?Set ADAPTER_IMAGE to the supplied Azure Government ACR release tag}

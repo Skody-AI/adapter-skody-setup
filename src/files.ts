@@ -1,8 +1,6 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, open, chmod, chown, copyFile, mkdtemp, rename, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
-
-export const deploymentDirectory = "/opt/skody-adapter";
+import { dirname, join, resolve } from "node:path";
 
 export interface FileOwner {
   uid: number;
@@ -20,6 +18,10 @@ async function inspect(path: string) {
 
 /** Reject links before touching root-owned deployment files or container-writable directories. */
 export async function preflightDirectory(directory: string): Promise<void> {
+  for (let parent = dirname(resolve(directory)); parent !== dirname(parent); parent = dirname(parent)) {
+    const info = await inspect(parent);
+    if (info && !info.isDirectory()) throw new Error(`Expected a real directory: ${parent}`);
+  }
   for (const name of ["", "config", "secrets", "data", ".docker"]) {
     const info = await inspect(join(directory, name));
     if (info && !info.isDirectory()) throw new Error(`Expected a real directory: ${join(directory, name)}`);
@@ -32,6 +34,7 @@ export async function preflightDirectory(directory: string): Promise<void> {
     "run.sh",
     "adapter-skody-setup",
     "cron.example",
+    "schedule.json",
     ".docker/config.json",
   ]) {
     const info = await inspect(join(directory, name));
@@ -78,6 +81,14 @@ export async function readExisting(path: string): Promise<string | undefined> {
 }
 
 export async function prepareDirectories(directory: string, account: FileOwner, root: FileOwner): Promise<void> {
+  // mkdir's recursive parents inherit setup's private umask. Shared parents must remain traversable.
+  const parents: string[] = [];
+  for (let parent = dirname(directory); !(await inspect(parent)); parent = dirname(parent)) parents.push(parent);
+  for (const parent of parents.reverse()) {
+    await mkdir(parent, { mode: 0o755, recursive: true });
+    await chmod(parent, 0o755);
+    await chown(parent, root.uid, root.gid);
+  }
   for (const [name, mode, owner] of [
     ["", 0o755, root],
     [".docker", 0o700, account],

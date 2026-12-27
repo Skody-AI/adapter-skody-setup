@@ -29,6 +29,8 @@ test("help works away from a checkout without root or configuration", () => {
   assert.match(result.stdout, /Ubuntu Server 24.04/);
   assert.match(result.stdout, /--api-key-file/);
   assert.match(result.stdout, /--apply/);
+  assert.match(result.stdout, /--instance/);
+  assert.match(result.stdout, /without changing the host timezone/);
   assert.match(result.stdout, /--schedule/);
   assert.match(result.stdout, /--snapshot-schedule/);
   assert.match(result.stdout, /--delta-schedule/);
@@ -82,6 +84,12 @@ test("run rejects setup flags instead of provisioning the host", () => {
   assert.equal(result.status, 2);
   assert.match(result.stderr, /Unknown option/);
   assert.doesNotMatch(result.stdout, /Install|Continue|SQL/);
+});
+
+test("the launcher requires an explicit instance before starting any run", () => {
+  const result = cli(["run"]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /--instance/);
 });
 
 test("rejects unexpected flags before touching the host", () => {

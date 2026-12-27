@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { chalk } from "zx";
 import { apiKey, parseConfig, readEnv } from "./config.ts";
 import { readExisting } from "./files.ts";
+import { parseSchedule } from "./schedule.ts";
 import type { Templates } from "./templates.ts";
 
 export interface SetupStatus {
@@ -25,6 +26,7 @@ interface Entry {
 
 /** Report installed paths without displaying configuration values or traversing run artifacts. */
 export async function printSetupSummary(options: {
+  instance: string;
   directory: string;
   cronPath: string;
   templates: Templates;
@@ -32,6 +34,7 @@ export async function printSetupSummary(options: {
   log(message: string): void;
 }): Promise<void> {
   const { directory, cronPath, templates, status, log } = options;
+  const applyCommand = `--instance ${options.instance} --apply`;
   const entries: Entry[] = [
     { path: "", mode: 0o755, directory: true, purpose: "Deployment directory" },
     { path: "config", mode: 0o700, directory: true, purpose: "Private ERP configuration" },
@@ -41,6 +44,12 @@ export async function printSetupSummary(options: {
     { path: "adapter-skody-setup", mode: 0o755, purpose: "Installed setup and launcher executable" },
     { path: "run.sh", mode: 0o755, purpose: "Launcher wrapper", expected: templates["run.sh"] },
     { path: "compose.yaml", mode: 0o644, purpose: "Container settings", expected: templates["compose.yaml"] },
+    {
+      path: "schedule.json",
+      mode: 0o644,
+      purpose: "Instance schedules and facility timezone",
+      validate: parseSchedule,
+    },
     { path: "cron.example", mode: 0o644, purpose: "Schedule reference; not the active schedule" },
     { path: ".env", mode: 0o600, purpose: "Edit for tenant URL, image and runtime settings", validate: readEnv },
     {
@@ -127,6 +136,8 @@ export async function printSetupSummary(options: {
   const healthColor = status.health === "passed" ? chalk.green : status.health === "failed" ? chalk.red : chalk.yellow;
   log(`Runner health check: ${healthColor(status.health.toUpperCase())}`);
   if (status.health === "not run")
-    log(`Run setup with ${chalk.cyan("--apply")} after correcting any reported issues to check ERP and Skody access.`);
-  log(`To change configuration, edit the indicated files, then rerun setup ${chalk.cyan("--apply")}.`);
+    log(
+      `Run setup with ${chalk.cyan(applyCommand)} after correcting any reported issues to check ERP and Skody access.`
+    );
+  log(`To change configuration, edit the indicated files, then rerun setup ${chalk.cyan(applyCommand)}.`);
 }

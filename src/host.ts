@@ -23,6 +23,9 @@ export const run: Run = async (args, options = {}) => {
   for (const key of ["DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"]) delete env[key];
   // Compose must validate the installed .env, not overrides inherited by sudo.
   for (const key of [
+    "COMPOSE_PROJECT_NAME",
+    "COMPOSE_FILE",
+    "COMPOSE_ENV_FILES",
     "ADAPTER_IMAGE",
     "SKODY_URL",
     "RUNNER_TIMEOUT_SECONDS",
@@ -39,7 +42,8 @@ export const run: Run = async (args, options = {}) => {
     env,
     cwd: options.cwd,
     input: options.input,
-    ...(options.inherit ? { stdio: "inherit" as const } : {}),
+    // Setup owns interactive input; timeout's background process group must not read the terminal.
+    stdio: options.inherit ? ["ignore", "inherit", "inherit"] : undefined,
   })`${args}`;
   return { code: result.exitCode ?? 1, stdout: result.stdout };
 };

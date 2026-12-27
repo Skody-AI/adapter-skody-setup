@@ -48,12 +48,12 @@ export function validateConfig(value: unknown): AdapterConfig {
   return config as unknown as AdapterConfig;
 }
 
-/** Normalize aliases and casing for the system timezone, without rewriting imported JSON. */
+/** Normalize facility timezone aliases and casing without rewriting imported JSON. */
 export function timezoneName(value: unknown): string {
   const zone = text(value, "IANA_TIMEZONE");
   try {
     const resolved = new Intl.DateTimeFormat("en-US", { timeZone: zone }).resolvedOptions().timeZone;
-    // Intl also accepts fixed offsets, which are not named zones understood by timedatectl.
+    // Fixed offsets do not carry the facility's daylight-saving rules; require a named zone.
     if (/^[+-]/.test(resolved)) throw new Error();
     return resolved;
   } catch {

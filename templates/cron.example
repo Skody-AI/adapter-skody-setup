@@ -1,4 +1,5 @@
-# Daily snapshot at 01:00; setup sets the VM timezone from the shop's IANA_TIMEZONE.
-0 1 * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode snapshot
-# Delta execution is controlled by Skody's deltaEnabled flag.
-5,25,45 * * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode delta
+# Setup manages /etc/cron.d/{{SERVICE_USER}} for this instance.
+# Configure timing with --snapshot-schedule and --delta-schedule; schedule.json stores it.
+# Every-minute checks evaluate each schedule in the facility timezone without changing the host.
+* * * * * {{SERVICE_USER}} {{DIRECTORY}}/adapter-skody-setup run --instance {{INSTANCE}} --mode snapshot --scheduled
+* * * * * {{SERVICE_USER}} {{DIRECTORY}}/adapter-skody-setup run --instance {{INSTANCE}} --mode delta --scheduled

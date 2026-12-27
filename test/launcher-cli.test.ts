@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
@@ -18,7 +18,10 @@ async function fixture(t: TestContext) {
   });
   await mkdir(join(directory, "bin"));
   await mkdir(join(directory, "secrets"));
-  await copyFile(new URL("../templates/run.sh", import.meta.url), join(directory, "run.sh"));
+  await writeFile(
+    join(directory, "run.sh"),
+    (await readFile(new URL("../templates/run.sh", import.meta.url), "utf8")).replaceAll("{{INSTANCE}}", "main")
+  );
   const command = process.env.SETUP_TEST_EXE
     ? [resolve(process.env.SETUP_TEST_EXE)]
     : [process.execPath, resolve("dist/adapter-skody-setup.mjs")];

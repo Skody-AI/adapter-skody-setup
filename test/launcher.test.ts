@@ -40,7 +40,7 @@ async function fixture(t: TestContext) {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !key.startsWith("RUNNER_") && key !== "SKODY_URL")
   );
-  const dependencies = { directory, env, launch: execute, fetch: send };
+  const dependencies = { instance: "main", directory, env, launch: execute, fetch: send };
   const records = async () => {
     const ids = await readdir(join(directory, "data/runs"));
     return Promise.all(
@@ -104,9 +104,31 @@ test("explicit snapshot mode reaches the container unchanged", async (t) => {
   assert.deepEqual(f.commands[0].args.slice(-3), ["adapter", "--mode", "snapshot"]);
 });
 
+test("scheduled checks do nothing until due and claim each local minute only once", async (t) => {
+  const f = await fixture(t);
+  await writeFile(
+    join(f.directory, "schedule.json"),
+    JSON.stringify({
+      version: 1,
+      timezone: "America/New_York",
+      snapshotSchedule: "0 1 * * *",
+      deltaSchedule: "5,25,45 * * * *",
+    })
+  );
+  assert.equal(await runAdapter({ ...f.dependencies, scheduled: true, now: new Date("2026-12-27T05:00:00Z") }), 0);
+  await assert.rejects(stat(join(f.directory, "data")), { code: "ENOENT" });
+  assert.equal(f.commands.length, 0);
+  assert.equal(f.uploaded.length, 0);
+  const due = { ...f.dependencies, scheduled: true, now: new Date("2026-12-27T06:00:00Z") };
+  assert.equal(await runAdapter(due), 0);
+  assert.equal(await runAdapter(due), 0);
+  assert.equal(f.commands.length, 1);
+  assert.equal(f.uploaded.length, 1);
+});
+
 test("delta mode reaches the container, which owns the API enablement check", async (t) => {
   const f = await fixture(t);
-  f.dependencies.env.RUNNER_PULL_POLICY = "always";
+  await writeFile(join(f.directory, ".env"), "SKODY_URL=https://file.invalid\nRUNNER_PULL_POLICY=always\n");
   assert.equal(await runAdapter({ ...f.dependencies, mode: "delta" }), 0);
   assert.equal(f.commands.length, 2);
   assert.deepEqual(f.commands[1].args.slice(-3), ["adapter", "--mode", "delta"]);
@@ -160,7 +182,7 @@ test("pulls once before running, with one lock, execution ID and Docker configur
 for (const code of [1, 124, 137])
   test(`failed/timed-out pull (${code}) records one failure without using the cached image`, async (t) => {
     const f = await fixture(t);
-    f.dependencies.env.RUNNER_PULL_POLICY = "always";
+    await writeFile(join(f.directory, ".env"), "SKODY_URL=https://file.invalid\nRUNNER_PULL_POLICY=always\n");
     f.state.pullCode = code;
     f.state.uploadFails = true;
     assert.equal(await f.run(), code);
@@ -175,14 +197,14 @@ for (const code of [1, 124, 137])
 
 test("invalid policy stops before Docker with the existing usage exit code", async (t) => {
   const f = await fixture(t);
-  f.dependencies.env.RUNNER_PULL_POLICY = "invalid";
+  await writeFile(join(f.directory, ".env"), "SKODY_URL=https://file.invalid\nRUNNER_PULL_POLICY=invalid\n");
   assert.equal(await f.run(), 2);
   assert.equal(f.commands.length, 0);
 });
 
 test("an actual overlapping invocation skips during pull without touching Docker", async (t) => {
   const f = await fixture(t);
-  f.dependencies.env.RUNNER_PULL_POLICY = "always";
+  await writeFile(join(f.directory, ".env"), "SKODY_URL=https://file.invalid\nRUNNER_PULL_POLICY=always\n");
   let entered!: () => void;
   let unblock!: () => void;
   const enteredPull = new Promise<void>((resolve) => {
@@ -269,16 +291,21 @@ test("a runner's terminal record prevents duplicate startup diagnostics", async 
   assert.equal(f.uploaded.length, 0);
 });
 
-test("exported settings override .env and API credentials never enter process arguments", async (t) => {
+test("instance settings override ambient values and API credentials never enter process arguments", async (t) => {
   const f = await fixture(t);
   f.state.runCode = 1;
   f.dependencies.env.SKODY_URL = "https://exported.invalid";
+  f.dependencies.env.COMPOSE_PROJECT_NAME = "another-tenant";
+  f.dependencies.env.ADAPTER_IMAGE = "another-image:local";
   f.dependencies.env.RUNNER_UID = "0";
   f.dependencies.env.RUNNER_GID = "0";
   assert.equal(await f.run(), 1);
   assert.equal(f.commands[0].env.RUNNER_UID, String(process.getuid!()));
   assert.equal(f.commands[0].env.RUNNER_GID, String(process.getgid!()));
-  assert.match(f.uploaded[0].url, /^https:\/\/exported.invalid\/api/);
+  assert.match(f.uploaded[0].url, /^https:\/\/file.invalid\/api/);
+  assert.equal(f.commands[0].env.COMPOSE_PROJECT_NAME, undefined);
+  assert.equal(f.commands[0].env.ADAPTER_IMAGE, undefined);
+  assert.ok(f.commands[0].args.join(" ").includes("--project-name skody-adapter-main"));
   assert.equal(new Headers(f.uploaded[0].init.headers).get("Authorization"), "Bearer fixture-key");
   assert.equal(f.uploaded[0].init.redirect, "error");
   assert.doesNotMatch(JSON.stringify(f.commands), /fixture-key/);

@@ -8,10 +8,21 @@ import { chalk } from "zx";
 // Canonical's extraction, API and retention algorithms have their own tests.
 assert.notEqual(process.getuid!(), 0);
 const config = JSON.parse(await readFile("/config/adapter.config.json", "utf8"));
-assert.equal(config.ERP_SCHEMA, "jobboss");
-assert.equal((await readFile("/run/secrets/skody-api-key", "utf8")).trim(), "integration-fixture-key");
+// Interactive setup selects the adapter by provider; imported configs can also name the schema.
+assert.equal(config.ERP_SCHEMA ?? "jobboss", "jobboss");
+assert.equal(config.ERP_CONNECTION.provider, "jobboss-sqlserver");
+assert.equal(
+  (await readFile("/run/secrets/skody-api-key", "utf8")).trim(),
+  config.fixtureKey ?? "integration-fixture-key"
+);
+assert.equal(process.env.SKODY_URL, config.fixtureTenant ?? "https://fixture.invalid");
 if (process.argv.length === 3 && process.argv[2] === "--check") {
-  const control = JSON.parse(await readFile("/data/integration-control.json", "utf8"));
+  const control = JSON.parse(
+    await readFile("/data/integration-control.json", "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return "{}"; // A new interactive instance has no injected failure controls.
+    })
+  );
   await writeFile("/data/integration-check.json", JSON.stringify({ uid: process.getuid!(), gid: process.getgid!() }), {
     mode: 0o600,
   });
@@ -36,6 +47,11 @@ for (const expired of control.remove ?? []) {
 await writeFile(join(directory, "fixture.json"), JSON.stringify({ uid: process.getuid!(), gid: process.getgid!() }), {
   mode: 0o600,
 });
+await writeFile(
+  join(directory, "tenant.json"),
+  JSON.stringify({ tenant: process.env.SKODY_URL, database: config.ERP_CONNECTION.database }),
+  { mode: 0o600 }
+);
 await appendFile(
   join(directory, "diagnostics.ndjson"),
   JSON.stringify({

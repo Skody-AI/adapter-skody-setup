@@ -4,29 +4,45 @@ import { mkdir, open, readFile, type FileHandle } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { pullPolicy } from "./config.ts";
-import { deploymentDirectory, preflightDirectory } from "./files.ts";
+import { preflightDirectory } from "./files.ts";
+import { instanceSettings } from "./instances.ts";
+import { claimScheduledRun, dueRun } from "./schedule.ts";
 import { launch, type Launch } from "./launcher-process.ts";
 import { LauncherDiagnostics } from "./launcher-diagnostics.ts";
 import { runnerColorArgs } from "./console-color.ts";
 
 interface Dependencies {
+  instance: string;
   directory?: string;
   mode?: string;
+  scheduled?: boolean;
+  reboot?: boolean;
+  now?: Date;
   env?: NodeJS.ProcessEnv;
   launch?: Launch;
   fetch?: typeof fetch;
 }
 
 /** One cron invocation. This path never prompts, installs packages, or changes configuration. */
-export async function runAdapter(dependencies: Dependencies = {}): Promise<number> {
+export async function runAdapter(dependencies: Dependencies): Promise<number> {
+  const instance = instanceSettings(dependencies.instance);
   if (process.getuid?.() === 0) {
-    throw new Error("Run adapters as skody-adapter: sudo -u skody-adapter /opt/skody-adapter/run.sh");
+    throw new Error(
+      `Run this instance as ${instance.serviceUser}: sudo -u ${instance.serviceUser} ${instance.directory}/run.sh`
+    );
   }
-  const directory = resolve(dependencies.directory ?? deploymentDirectory);
+  const directory = resolve(dependencies.directory ?? instance.directory);
   const execute = dependencies.launch ?? launch;
   const mode = dependencies.mode ?? "snapshot";
   const label = mode === "delta" ? "Delta" : "Snapshot";
   await preflightDirectory(directory);
+  if (dependencies.reboot && !dependencies.scheduled) throw new Error("--reboot requires --scheduled.");
+  if (dependencies.scheduled && mode !== "snapshot" && mode !== "delta")
+    throw new Error("--mode must be snapshot or delta.");
+  const scheduled = dependencies.scheduled
+    ? await dueRun(directory, mode as "snapshot" | "delta", dependencies.now ?? new Date(), dependencies.reboot)
+    : undefined;
+  if (dependencies.scheduled && !scheduled) return 0;
   const executionId = randomUUID();
   const startTime = new Date().toISOString();
   const data = join(directory, "data");
@@ -50,10 +66,14 @@ export async function runAdapter(dependencies: Dependencies = {}): Promise<numbe
 
   let step = "launcher";
   try {
-    // Use Node's dotenv reader, keeping exported values ahead of .env as Compose does.
+    // The selected instance owns these settings; ambient values must not route it to another tenant.
+    for (const key of Object.keys(env)) {
+      if (key.startsWith("RUNNER_") || key.startsWith("COMPOSE_") || key === "SKODY_URL" || key === "ADAPTER_IMAGE")
+        delete env[key];
+    }
     env = {
-      ...parseEnv(await readFile(join(directory, ".env"), "utf8")),
       ...env,
+      ...parseEnv(await readFile(join(directory, ".env"), "utf8")),
       DOCKER_CONFIG: join(directory, ".docker"),
       RUNNER_EXECUTION_ID: executionId,
       // Keep container file ownership aligned with this process, including manual runs.
@@ -84,6 +104,7 @@ export async function runAdapter(dependencies: Dependencies = {}): Promise<numbe
       );
       return lockCode;
     }
+    if (scheduled && !(await claimScheduledRun(scheduled))) return 0;
 
     step = "image-pull";
     let policy;
@@ -93,7 +114,16 @@ export async function runAdapter(dependencies: Dependencies = {}): Promise<numbe
       await diagnostics.report("execution.finished", 2, "RUNNER_PULL_POLICY must be always or never.", step);
       return 2;
     }
-    const compose = ["docker", "compose", "--env-file", ".env", "--file", "compose.yaml"];
+    const compose = [
+      "docker",
+      "compose",
+      "--project-name",
+      instance.projectName,
+      "--env-file",
+      ".env",
+      "--file",
+      "compose.yaml",
+    ];
     if (policy === "always") {
       const code = await execute(
         ["timeout", "--kill-after=30s", "300s", ...compose, "pull", "--policy", "always", "adapter"],

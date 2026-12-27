@@ -1,10 +1,8 @@
 import { checked, type Run } from "./host.ts";
 import type { FileOwner } from "./files.ts";
 
-export const serviceUser = "skody-adapter";
-
 /** Read the allocated identity without creating the account or changing its groups. */
-export async function inspectAccount(run: Run): Promise<FileOwner | undefined> {
+export async function inspectAccount(run: Run, serviceUser: string): Promise<FileOwner | undefined> {
   const existing = await run(["getent", "passwd", serviceUser]);
   if (existing.code === 2) return undefined;
   if (existing.code !== 0) throw new Error(`Cannot look up the ${serviceUser} account (exit ${existing.code}).`);
@@ -17,8 +15,8 @@ export async function inspectAccount(run: Run): Promise<FileOwner | undefined> {
 }
 
 /** Provision once; cron and the container share this account's numeric identity. */
-export async function prepareAccount(run: Run, directory: string): Promise<FileOwner> {
-  let account = await inspectAccount(run);
+export async function prepareAccount(run: Run, directory: string, serviceUser: string): Promise<FileOwner> {
+  let account = await inspectAccount(run, serviceUser);
   if (!account) {
     await checked(run, [
       "useradd",
@@ -31,7 +29,7 @@ export async function prepareAccount(run: Run, directory: string): Promise<FileO
       "/usr/sbin/nologin",
       serviceUser,
     ]);
-    account = await inspectAccount(run);
+    account = await inspectAccount(run, serviceUser);
     if (!account) throw new Error(`The ${serviceUser} account was not created.`);
   }
   await checked(run, ["groupadd", "--force", "docker"]);
@@ -40,6 +38,6 @@ export async function prepareAccount(run: Run, directory: string): Promise<FileO
 }
 
 /** Check Docker and registry access as the same account that cron will use. */
-export function asServiceUser(run: Run): Run {
+export function asServiceUser(run: Run, serviceUser: string): Run {
   return (args, options) => run(["runuser", "--user", serviceUser, "--", ...args], options);
 }

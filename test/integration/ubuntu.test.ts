@@ -7,9 +7,12 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { $ } from "zx";
+import { timezoneName } from "../../src/config.ts";
+import { terminal } from "./terminal.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const deployment = "/opt/skody-adapter";
+const deployment = "/opt/skody-adapter/instances/main";
+const westDeployment = "/opt/skody-adapter/instances/west";
 
 test(
   "fresh Ubuntu installs Docker and runs snapshots under the service account",
@@ -49,12 +52,24 @@ test(
     // Always use the local daemon. The test container gets its own daemon and no host mounts.
     const docker = (...args: string[]) =>
       $({ quiet: true, nothrow: true })`docker --host unix:///var/run/docker.sock ${args}`;
-    const inside = (...args: string[]) => docker("exec", name, ...args);
+    const inside = (...args: string[]) => {
+      const setupIndex = args.indexOf("/fixture/setup");
+      if (setupIndex >= 0 && !args.includes("--instance")) args.splice(setupIndex + 1, 0, "--instance", "main");
+      if (args.includes(deployment + "/adapter-skody-setup") && args.includes("run") && !args.includes("--instance"))
+        args.push("--instance", "main");
+      return docker("exec", name, ...args);
+    };
     const checked = async (...args: string[]) => {
       const result = await inside(...args);
       assert.equal(result.exitCode, 0, `${args.join(" ")}\n${result.stdout}\n${result.stderr}`);
       return result.stdout.trim();
     };
+    const interactive = (label: string, args: string[], answers: Array<{ prompt: string; input: string }>) =>
+      terminal({
+        command: ["docker", "--host", "unix:///var/run/docker.sock", "exec", "-it", name, "/fixture/setup", ...args],
+        answers,
+        log: join(temporary, `${label}.log`),
+      });
     const put = async (path: string, content: string) => {
       const result = await $({
         quiet: true,
@@ -64,9 +79,12 @@ test(
       assert.equal(result.exitCode, 0, result.stderr);
     };
     const read = (path: string) => checked("cat", path);
-    const timezone = () => checked("timedatectl", "show", "--property=Timezone", "--value");
-    const setControl = async (value: { wait?: boolean; remove?: string[]; checkFails?: boolean }) => {
-      const path = `${deployment}/data/integration-control.json`;
+    const timezone = async () => timezoneName(await checked("timedatectl", "show", "--property=Timezone", "--value"));
+    const setControl = async (
+      value: { wait?: boolean; remove?: string[]; checkFails?: boolean },
+      directory = deployment
+    ) => {
+      const path = `${directory}/data/integration-control.json`;
       // The running fixture must never read JSON while it is being rewritten.
       await put(`${path}.next`, JSON.stringify(value));
       await checked("chmod", "644", `${path}.next`);
@@ -91,7 +109,8 @@ test(
         .filter(Boolean);
     const records = async (id: string) =>
       (await read(`${deployment}/data/runs/${id}/diagnostics.ndjson`)).split("\n").map((line) => JSON.parse(line));
-    const launch = () => inside("runuser", "--user", "skody-adapter", "--", `${deployment}/adapter-skody-setup`, "run");
+    const launch = () =>
+      inside("runuser", "--user", "skody-adapter-main", "--", `${deployment}/adapter-skody-setup`, "run");
     const until = async (description: string, ready: () => Promise<boolean>, milliseconds = 30_000) => {
       const deadline = Date.now() + milliseconds;
       while (Date.now() < deadline) {
@@ -143,6 +162,9 @@ test(
     assert.notEqual((await inside("sh", "-c", "command -v node")).exitCode, 0, "Node must not be preinstalled");
     assert.notEqual((await inside("sh", "-c", "command -v bun")).exitCode, 0, "Bun must not be preinstalled");
     await checked("/fixture/setup", "--help");
+    const unnamed = await docker("exec", name, "/fixture/setup", "--apply");
+    assert.notEqual(unnamed.exitCode, 0);
+    assert.match(unnamed.stderr, /--instance/);
     const originalTimezone = await timezone();
     assert.notEqual(originalTimezone, "America/New_York", "exercise a fresh VM with a different timezone");
     const preview = await checked(
@@ -153,15 +175,28 @@ test(
       "never"
     );
     assert.match(preview, /Pending setup changes/);
-    assert.match(preview, /Set VM timezone from .* to America\/New_York/);
+    assert.match(preview, /Facility timezone: America\/New_York/);
     assert.match(preview, /Inspection only; no changes made/);
+    await t.test("first terminal inspection validates the instance name without writing", async () => {
+      const selected = await interactive(
+        "terminal-first-inspection",
+        ["--pull-policy", "never"],
+        [
+          { prompt: "New instance name (e.g. tenant-a): ", input: "../invalid\n" },
+          { prompt: "New instance name (e.g. tenant-a): ", input: "main\n" },
+        ]
+      );
+      assert.equal(selected.code, 0, selected.output);
+      assert.match(selected.output, /Instance name must be/);
+      assert.match(selected.output, /Inspection only; no changes made/);
+    });
     assert.equal(await timezone(), originalTimezone, "inspection must not change the VM timezone");
     assert.notEqual(
       (await inside("test", "-e", deployment)).exitCode,
       0,
       "inspection must not create deployment files"
     );
-    assert.equal((await inside("getent", "passwd", "skody-adapter")).exitCode, 2);
+    assert.equal((await inside("getent", "passwd", "skody-adapter-main")).exitCode, 2);
     assert.equal((await inside("sh", "-c", "command -v docker")).exitCode, 127, "inspection must not install Docker");
     // Avoid nested overlay filesystems; this affects only the disposable daemon.
     await checked("mkdir", "-p", "/etc/docker");
@@ -195,7 +230,7 @@ test(
     await writeFile(join(temporary, "missing-image.log"), missingImage.stdout + missingImage.stderr);
     assert.notEqual(missingImage.exitCode, 0);
     assert.match(missingImage.stderr, /not present locally/);
-    assert.notEqual((await inside("test", "-e", "/etc/cron.d/skody-adapter")).exitCode, 0);
+    assert.notEqual((await inside("test", "-e", "/etc/cron.d/skody-adapter-main")).exitCode, 0);
     assert.equal(await timezone(), originalTimezone);
     // Docker is now provisioned; build the local fixture before a successful setup check.
     await checked("docker", "build", "--tag", "skody-integration-runner:local", "/fixture/runner");
@@ -204,7 +239,7 @@ test(
     await writeFile(join(temporary, "failed-check.log"), failedCheck.stdout + failedCheck.stderr);
     assert.notEqual(failedCheck.exitCode, 0);
     assert.match(failedCheck.stdout, /Fixture health check failed/, failedCheck.stderr);
-    assert.notEqual((await inside("test", "-e", "/etc/cron.d/skody-adapter")).exitCode, 0);
+    assert.notEqual((await inside("test", "-e", "/etc/cron.d/skody-adapter-main")).exitCode, 0);
     assert.equal(await timezone(), originalTimezone);
     await setControl({});
     const install = await inside(...installArgs);
@@ -212,38 +247,204 @@ test(
     assert.equal(install.exitCode, 0, install.stdout + install.stderr);
     assert.match(install.stdout, /Runner health check passed/);
     console.log("Installation completed; checking service account, Docker and Compose.");
-    assert.equal(await timezone(), "America/New_York");
-    const uid = await checked("id", "--user", "skody-adapter");
-    const gid = await checked("id", "--group", "skody-adapter");
+    assert.equal(await timezone(), originalTimezone);
+    const uid = await checked("id", "--user", "skody-adapter-main");
+    const gid = await checked("id", "--group", "skody-adapter-main");
     assert.notEqual(uid, "0");
     assert.notEqual(uid, gid, "exercise a primary GID that differs from the UID");
     assert.deepEqual(JSON.parse(await read(`${deployment}/data/integration-check.json`)), {
       uid: Number(uid),
       gid: Number(gid),
     });
-    assert.match(await checked("id", "--name", "--groups", "skody-adapter"), /\bdocker\b/);
+    assert.match(await checked("id", "--name", "--groups", "skody-adapter-main"), /\bdocker\b/);
     for (const service of ["docker.service", "cron.service"]) {
       assert.equal(await checked("systemctl", "is-enabled", service), "enabled");
       assert.equal(await checked("systemctl", "is-active", service), "active");
     }
-    await checked("runuser", "--user", "skody-adapter", "--", "docker", "info");
-    await checked("runuser", "--user", "skody-adapter", "--", "docker", "compose", "version");
+    await checked("runuser", "--user", "skody-adapter-main", "--", "docker", "info");
+    await checked("runuser", "--user", "skody-adapter-main", "--", "docker", "compose", "version");
     for (const path of [".env", "config/adapter.config.json", "secrets/skody-api-key", "run.lock"]) {
       assert.equal(await checked("stat", "-c", "%u:%g:%a", `${deployment}/${path}`), `${uid}:${gid}:600`);
     }
     assert.equal(await checked("stat", "-c", "%u:%g:%a", `${deployment}/adapter-skody-setup`), "0:0:755");
-    assert.match(await read(`${deployment}/cron.example`), /\* skody-adapter \/opt/);
-    const scheduled = await read("/etc/cron.d/skody-adapter");
-    assert.match(scheduled, /^0 0 31 2 \* skody-adapter /);
-    assert.match(scheduled, /^0 0 31 2 .* --mode snapshot$/m);
-    assert.match(scheduled, /^0 0 31 2 .* --mode delta$/m);
-    assert.equal(await checked("stat", "-c", "%u:%g:%a", "/etc/cron.d/skody-adapter"), "0:0:644");
+    assert.match(await read(`${deployment}/cron.example`), /\* skody-adapter-main \/opt/);
+    const scheduled = await read("/etc/cron.d/skody-adapter-main");
+    assert.equal(JSON.parse(await read(`${deployment}/schedule.json`)).snapshotSchedule, "0 0 31 2 *");
+    assert.match(scheduled, /^\* \* \* \* \* .* --mode snapshot --scheduled$/m);
+    assert.match(scheduled, /^\* \* \* \* \* .* --mode delta --scheduled$/m);
+    assert.equal(await checked("stat", "-c", "%u:%g:%a", "/etc/cron.d/skody-adapter-main"), "0:0:644");
     assert.notEqual(
       (await inside("test", "-e", `${deployment}/data/runs`)).exitCode,
       0,
       "setup must not start a snapshot"
     );
     assert.match(await checked("/fixture/setup"), /No local setup changes needed/);
+
+    await t.test("terminal selection completes the Docker health check without timing out", async () => {
+      const selected = await interactive(
+        "terminal-existing-instance",
+        ["--apply"],
+        [
+          { prompt: "Instance number or name: ", input: "99\n" },
+          { prompt: "Instance number or name: ", input: "1\n" },
+        ]
+      );
+      assert.equal(selected.code, 0, selected.output);
+      assert.match(selected.output, /Fixture health check passed/);
+      assert.match(selected.output, /Runner health check passed/);
+      assert.match(selected.output, /Setup complete/);
+      assert.doesNotMatch(selected.output, /SQL Server hostname:/);
+      assert.equal(await read("/etc/cron.d/skody-adapter-main"), scheduled);
+    });
+
+    await t.test("two tenant instances keep credentials, projects, identities and locks separate", async () => {
+      const mainPaths = [".env", "config/adapter.config.json", "secrets/skody-api-key", "schedule.json"];
+      const before = await Promise.all(mainPaths.map((path) => read(`${deployment}/${path}`)));
+      const config = JSON.parse(await read("/fixture/adapter.config.json"));
+      config.IANA_TIMEZONE = "America/Los_Angeles";
+      config.ERP_CONNECTION.database = "west-database";
+      config.fixtureTenant = "https://west.invalid";
+      config.fixtureKey = "west-fixture-key";
+      await put("/fixture/west.json", JSON.stringify(config));
+      await put("/fixture/west-key", "west-fixture-key\n");
+      await checked("mkdir", "-p", `${westDeployment}/data`);
+      await setControl({}, westDeployment);
+      await checked(
+        "/fixture/setup",
+        "--instance",
+        "west",
+        "--config",
+        "/fixture/west.json",
+        "--api-key-file",
+        "/fixture/west-key",
+        "--skody-url",
+        "https://west.invalid",
+        "--image",
+        "skody-integration-runner:local",
+        "--pull-policy",
+        "never",
+        "--snapshot-schedule",
+        "0 0 31 2 *",
+        "--delta-schedule",
+        "0 0 31 2 *",
+        "--apply"
+      );
+      assert.equal(await timezone(), originalTimezone);
+      assert.equal(JSON.parse(await read(`${westDeployment}/schedule.json`)).timezone, "America/Los_Angeles");
+      assert.notEqual(await checked("id", "--user", "skody-adapter-west"), uid);
+      assert.match(await read(`${westDeployment}/compose.yaml`), /^name: skody-adapter-west/m);
+      assert.match(await read(`${deployment}/compose.yaml`), /^name: skody-adapter-main/m);
+      assert.notEqual(
+        (await inside("runuser", "--user", "skody-adapter-west", "--", "cat", `${deployment}/secrets/skody-api-key`))
+          .exitCode,
+        0
+      );
+      assert.deepEqual(await Promise.all(mainPaths.map((path) => read(`${deployment}/${path}`))), before);
+      assert.equal(await read("/etc/cron.d/skody-adapter-main"), scheduled);
+      await checked("/fixture/setup", "--instance", "west", "--apply");
+      assert.deepEqual(await Promise.all(mainPaths.map((path) => read(`${deployment}/${path}`))), before);
+
+      await checked("rm", "-f", `${deployment}/data/integration-ready`);
+      await setControl({ wait: true });
+      await setControl({ wait: true }, westDeployment);
+      const mainRun = launch();
+      const westRun = inside("runuser", "--user", "skody-adapter-west", "--", `${westDeployment}/run.sh`);
+      try {
+        await until(
+          "both instance containers active",
+          async () =>
+            (await inside("test", "-f", `${deployment}/data/integration-ready`)).exitCode === 0 &&
+            (await inside("test", "-f", `${westDeployment}/data/integration-ready`)).exitCode === 0
+        );
+        const projects = await checked("docker", "ps", "--format", '{{.Label "com.docker.compose.project"}}');
+        assert.ok(projects.split("\n").includes("skody-adapter-main"));
+        assert.ok(projects.split("\n").includes("skody-adapter-west"));
+      } finally {
+        await setControl({});
+        await setControl({}, westDeployment);
+        for (const result of await Promise.all([mainRun, westRun]))
+          assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+      }
+      const westId = await read(`${westDeployment}/data/integration-ready`);
+      assert.deepEqual(JSON.parse(await read(`${westDeployment}/data/runs/${westId}/tenant.json`)), {
+        tenant: "https://west.invalid",
+        database: "west-database",
+      });
+      assert.notEqual((await inside("test", "-d", `${deployment}/data/runs/${westId}`)).exitCode, 0);
+    });
+
+    await t.test(
+      "terminal setup adds an instance with hidden secrets, supports reruns and cancels cleanly",
+      async () => {
+        const existingPaths = [deployment, westDeployment].flatMap((directory) =>
+          [".env", "config/adapter.config.json", "secrets/skody-api-key", "schedule.json"].map(
+            (path) => `${directory}/${path}`
+          )
+        );
+        const before = await Promise.all(existingPaths.map(read));
+        const added = await interactive(
+          "terminal-new-instance",
+          [
+            "--apply",
+            "--image",
+            "skody-integration-runner:local",
+            "--pull-policy",
+            "never",
+            "--snapshot-schedule",
+            "0 0 31 2 *",
+            "--delta-schedule",
+            "0 0 31 2 *",
+          ],
+          [
+            { prompt: "Instance number or name: ", input: "3\n" },
+            { prompt: "New instance name (e.g. tenant-a): ", input: "main\n" },
+            { prompt: "New instance name (e.g. tenant-a): ", input: "prompted\n" },
+            { prompt: "Enter a number or a full IANA timezone (e.g. Europe/London): ", input: "4\n" },
+            { prompt: "SQL Server hostname: ", input: "prompted.invalid\n" },
+            { prompt: "SQL Server port [1433]: ", input: "\n" },
+            { prompt: "SQL database: ", input: "prompted-database\n" },
+            { prompt: "Windows domain (empty for no domain) []: ", input: "\n" },
+            { prompt: "SQL Windows username: ", input: "fixture-user\n" },
+            { prompt: "SQL password (hidden): ", input: "prompted-sql-secret\n" },
+            { prompt: "Skody integration API key (hidden): ", input: "integration-fixture-key\n" },
+            { prompt: "Skody tenant base URL (with https://): ", input: "https://fixture.invalid\n" },
+          ]
+        );
+        assert.equal(added.code, 0, added.output);
+        assert.match(added.output, /already exists/);
+        assert.match(added.output, /Runner health check passed/);
+        assert.match(added.output, /Setup complete/);
+        assert.doesNotMatch(added.output, /prompted-sql-secret|integration-fixture-key/);
+        const prompted = "/opt/skody-adapter/instances/prompted";
+        const config = JSON.parse(await read(`${prompted}/config/adapter.config.json`));
+        assert.equal(config.IANA_TIMEZONE, "America/Los_Angeles");
+        assert.equal(config.ERP_CONNECTION.database, "prompted-database");
+        assert.equal(config.ERP_CONNECTION.port, 1433);
+        assert.equal(config.ERP_CONNECTION.auth.password, "prompted-sql-secret");
+        assert.equal(await read(`${prompted}/secrets/skody-api-key`), "integration-fixture-key");
+        assert.equal(await timezone(), originalTimezone);
+        const rerun = await interactive(
+          "terminal-rerun",
+          ["--apply"],
+          [{ prompt: "Instance number or name: ", input: "prompted\n" }]
+        );
+        assert.equal(rerun.code, 0, rerun.output);
+        assert.match(rerun.output, /Setup complete/);
+        assert.doesNotMatch(rerun.output, /SQL Server hostname:|SQL password \(hidden\):/);
+        const cancelled = await interactive(
+          "terminal-cancel",
+          ["--apply"],
+          [
+            { prompt: "Instance number or name: ", input: "4\n" },
+            { prompt: "New instance name (e.g. tenant-a): ", input: "\x03" },
+          ]
+        );
+        assert.equal(cancelled.code, 1, cancelled.output);
+        assert.match(cancelled.output, /Setup cancelled/);
+        assert.equal(await checked("ls", "/opt/skody-adapter/instances"), "main\nprompted\nwest");
+        assert.deepEqual(await Promise.all(existingPaths.map(read)), before);
+      }
+    );
 
     await t.test("cron validation rejects invalid schedules without changing the installed job", async () => {
       for (const schedule of [
@@ -257,14 +458,14 @@ test(
       ]) {
         const result = await inside("/fixture/setup", "--schedule", schedule);
         assert.notEqual(result.exitCode, 0, schedule);
-        assert.equal(await read("/etc/cron.d/skody-adapter"), scheduled);
+        assert.equal(await read("/etc/cron.d/skody-adapter-main"), scheduled);
       }
       const valid = await checked("/fixture/setup", "--schedule", "15 3 * * mon-fri");
-      assert.match(valid, /Change cron schedule/);
-      assert.equal(await read("/etc/cron.d/skody-adapter"), scheduled);
+      assert.match(valid, /Update instance scheduling/);
+      assert.equal(await read("/etc/cron.d/skody-adapter-main"), scheduled);
       const delta = await checked("/fixture/setup", "--delta-schedule", "*/10 * * * *");
-      assert.match(delta, /Update delta cron schedule/);
-      assert.equal(await read("/etc/cron.d/skody-adapter"), scheduled);
+      assert.match(delta, /Update instance scheduling/);
+      assert.equal(await read("/etc/cron.d/skody-adapter-main"), scheduled);
     });
 
     await t.test("real Compose launches non-root and both processes own the same log folder", async () => {
@@ -303,10 +504,12 @@ test(
         "FORCE_COLOR=1",
         "runuser",
         "--user",
-        "skody-adapter",
+        "skody-adapter-main",
         "--",
         `${deployment}/adapter-skody-setup`,
-        "run"
+        "run",
+        "--instance",
+        "main"
       );
       assert.equal(manual.exitCode, 0, manual.stdout + manual.stderr);
       assert.match(manual.stdout, /\u001b\[34mFixture container completed\.\u001b\[39m/);
@@ -368,25 +571,26 @@ test(
       await checked("chown", "--recursive", "0:0", old);
       const env = await read(`${deployment}/.env`);
       const lock = await checked("stat", "-c", "%i", `${deployment}/run.lock`);
-      await put("/etc/cron.d/skody-adapter", scheduled.replace(" skody-adapter ", " root ") + "\n");
-      await checked("chmod", "666", "/etc/cron.d/skody-adapter");
+      await put("/etc/cron.d/skody-adapter-main", scheduled.replace(" skody-adapter-main ", " root ") + "\n");
+      await checked("chmod", "666", "/etc/cron.d/skody-adapter-main");
       await checked("chmod", "644", `${deployment}/secrets/skody-api-key`);
       const inspection = await checked("/fixture/setup");
       assert.match(inspection, /Repair ownership or permissions: .*secrets\/skody-api-key/);
-      assert.match(inspection, /Run the cron job as skody-adapter, replacing root/);
-      assert.match(await read("/etc/cron.d/skody-adapter"), / root /);
+      assert.match(inspection, /Update instance scheduling/);
+      assert.match(await read("/etc/cron.d/skody-adapter-main"), / root /);
       assert.equal(await checked("stat", "-c", "%a", `${deployment}/secrets/skody-api-key`), "644");
       await checked("/fixture/setup", "--apply");
       assert.equal(await checked("stat", "-c", "%a", `${deployment}/secrets/skody-api-key`), "600");
       assert.equal(await read(`${deployment}/.env`), env);
-      assert.equal(await read("/etc/cron.d/skody-adapter"), scheduled);
-      assert.equal(await checked("stat", "-c", "%u:%g:%a", "/etc/cron.d/skody-adapter"), "0:0:644");
+      assert.equal(await read("/etc/cron.d/skody-adapter-main"), scheduled);
+      assert.equal(await checked("stat", "-c", "%u:%g:%a", "/etc/cron.d/skody-adapter-main"), "0:0:644");
       assert.equal(await checked("stat", "-c", "%i", `${deployment}/run.lock`), lock);
       assert.equal(await checked("stat", "-c", "%u:%g", `${old}/console.log`), `${uid}:${gid}`);
       await setControl({ remove: expired });
       const cleaned = await launch();
       assert.equal(cleaned.exitCode, 0, cleaned.stdout + cleaned.stderr);
       assert.equal((await ids()).length, 1, "the container can remove old launcher-owned folders");
+      await setControl({});
     });
 
     await t.test("Docker and cron start after restarting the Ubuntu container", async () => {
@@ -400,7 +604,7 @@ test(
         },
         60_000
       );
-      assert.equal(await timezone(), "America/New_York", "shop timezone persists after reboot");
+      assert.equal(await timezone(), originalTimezone, "host timezone remains unchanged after reboot");
       await setControl({});
       const result = await launch();
       assert.equal(result.exitCode, 0, result.stdout + result.stderr);
@@ -410,13 +614,23 @@ test(
       const before = new Set(await ids());
       // Limit the hours to shop-local time, so a cron daemon still using UTC would not run.
       // Include the next hour in case this test crosses an hour boundary.
-      const hour = Number(await checked("date", "+%H"));
+      const hour = Number(await checked("env", "TZ=America/New_York", "date", "+%H"));
       const localSchedule = `* ${hour},${(hour + 1) % 24} * * *`;
       const preview = await checked("/fixture/setup", "--snapshot-schedule", localSchedule);
-      assert.match(preview, /Change cron schedule/);
-      assert.equal(await read("/etc/cron.d/skody-adapter"), scheduled);
+      assert.match(preview, /Update instance scheduling/);
+      assert.equal(await read("/etc/cron.d/skody-adapter-main"), scheduled);
       await checked("/fixture/setup", "--snapshot-schedule", localSchedule, "--apply");
-      assert.match(await read("/etc/cron.d/skody-adapter"), /^0 0 31 2 .* --mode delta$/m);
+      assert.match(await read("/etc/cron.d/skody-adapter-main"), /^\* \* \* \* \* .* --mode delta --scheduled$/m);
+      const westHour = Number(await checked("env", "TZ=America/Los_Angeles", "date", "+%H"));
+      const previousWest = await read(`${westDeployment}/data/integration-ready`);
+      await checked(
+        "/fixture/setup",
+        "--instance",
+        "west",
+        "--snapshot-schedule",
+        `* ${westHour},${(westHour + 1) % 24} * * *`,
+        "--apply"
+      );
       try {
         await until(
           "scheduled snapshot",
@@ -435,8 +649,20 @@ test(
           uid: Number(uid),
           gid: Number(gid),
         });
+        await until(
+          "west facility schedule",
+          async () => {
+            const westId = await read(`${westDeployment}/data/integration-ready`);
+            if (westId === previousWest) return false;
+            const result = await inside("cat", `${westDeployment}/data/runs/${westId}/diagnostics.ndjson`);
+            return result.exitCode === 0 && result.stdout.includes('"launcher.finished"');
+          },
+          90_000
+        );
+        assert.equal(await timezone(), originalTimezone);
       } finally {
-        await checked("rm", "-f", "/etc/cron.d/skody-adapter");
+        await checked("rm", "-f", "/etc/cron.d/skody-adapter-main");
+        await checked("rm", "-f", "/etc/cron.d/skody-adapter-west");
       }
     });
   }

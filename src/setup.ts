@@ -15,7 +15,6 @@ import {
   validateConfig,
 } from "./config.ts";
 import {
-  deploymentDirectory,
   installFile,
   installExecutable,
   preflightDirectory,
@@ -23,12 +22,13 @@ import {
   readExisting,
   type FileOwner,
 } from "./files.ts";
-import { asServiceUser, prepareAccount, serviceUser } from "./account.ts";
+import { asServiceUser, prepareAccount } from "./account.ts";
 import { checked, inspectHost, installPackages } from "./host.ts";
 import type { Run } from "./host.ts";
 import { promptConfig } from "./prompt.ts";
 import type { Prompt } from "./prompt.ts";
-import type { Templates } from "./templates.ts";
+import { renderTemplates, type Templates } from "./templates.ts";
+import { instanceSettings } from "./instances.ts";
 import {
   hasRegistryCredential,
   loginRegistry,
@@ -37,11 +37,12 @@ import {
   type RegistryCredential,
 } from "./registry.ts";
 import { inspectSetup } from "./inspection.ts";
-import { cronPath, inspectCron, installCron } from "./cron.ts";
+import { inspectCron, installCron } from "./cron.ts";
 import { printSetupSummary, type SetupStatus } from "./summary.ts";
 import { runnerColorArgs } from "./console-color.ts";
 
 export interface Options {
+  instance: string;
   config?: string;
   apiKeyFile?: string;
   skodyUrl?: string;
@@ -69,14 +70,22 @@ interface Dependencies {
 }
 
 export async function setup(options: Options, dependencies: Dependencies): Promise<void> {
+  const instance = instanceSettings(options.instance);
+  dependencies = {
+    ...dependencies,
+    directory: dependencies.directory ?? instance.directory,
+    cronPath: dependencies.cronPath ?? instance.cronPath,
+    templates: renderTemplates(dependencies.templates, instance.name),
+  };
   const status: SetupStatus = { outcome: "failed", health: "not run", pendingChanges: 0, privateRegistry: false };
   try {
     await configureSetup(options, dependencies, status);
     status.outcome = options.apply ? "complete" : "inspection";
   } finally {
     await printSetupSummary({
-      directory: dependencies.directory ?? deploymentDirectory,
-      cronPath: dependencies.cronPath ?? cronPath,
+      instance: instance.name,
+      directory: dependencies.directory!,
+      cronPath: dependencies.cronPath!,
       templates: dependencies.templates,
       status,
       log: dependencies.log,
@@ -86,12 +95,14 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
 
 async function configureSetup(options: Options, dependencies: Dependencies, status: SetupStatus): Promise<void> {
   const { run, templates, log, ask } = dependencies;
-  const directory = dependencies.directory ?? deploymentDirectory;
+  const { name, serviceUser, projectName } = instanceSettings(options.instance);
+  const directory = dependencies.directory!;
   const phase = (step: number, title: string) => {
     status.phase = title;
     log(`\n${chalk.bold.blue(`[${step}/${options.apply ? 7 : 2}] ${title}`)}`);
   };
   log(`Mode: ${options.apply ? chalk.yellow("APPLY") : chalk.cyan("INSPECTION")}`);
+  log(`Instance: ${chalk.cyan(name)}`);
   log(`Deployment: ${chalk.cyan(directory)}`);
   phase(1, "Read and validate configuration");
   if (!(await stat(dependencies.executable)).isFile()) throw new Error("Setup requires a standalone executable.");
@@ -185,11 +196,13 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
     throw new Error("The published runner image currently supports x64 (amd64) hosts only.");
   const currentTimezone = await checked(run, ["timedatectl", "show", "--property=Timezone", "--value"]);
   const timezone = config ? timezoneName(config.IANA_TIMEZONE) : undefined;
-  const changeTimezone = timezone !== undefined && timezone !== currentTimezone;
   const rootOwner = dependencies.rootOwner ?? { uid: 0, gid: 0 };
   const cron = await inspectCron({
-    path: dependencies.cronPath ?? cronPath,
+    path: dependencies.cronPath!,
     directory,
+    instance: name,
+    serviceUser,
+    timezone,
     owner: rootOwner,
     schedule: options.schedule,
     snapshotSchedule: options.snapshotSchedule,
@@ -198,6 +211,7 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
   const changes = await inspectSetup({
     directory,
     executable: dependencies.executable,
+    serviceUser,
     rootOwner,
     run,
     packages: plan,
@@ -206,11 +220,9 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
     registryCredentialsNeeded,
   });
   changes.push(...cron.changes);
-  if (changeTimezone)
-    changes.push(`Set VM timezone from ${chalk.cyan(currentTimezone || "unset (UTC)")} to ${chalk.cyan(timezone)}.`);
   status.pendingChanges = changes.length;
   log(
-    `VM timezone: ${chalk.cyan(currentTimezone || "unset (UTC)")}. Shop timezone: ${chalk.cyan(timezone ?? "needs adapter configuration")}.`
+    `VM timezone: ${chalk.cyan(currentTimezone || "unset (UTC)")}. Facility timezone: ${chalk.cyan(timezone ?? "needs adapter configuration")}.`
   );
   const scheduleTimezone = timezone ?? "facility timezone pending";
   log(
@@ -256,9 +268,9 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
   );
   await (dependencies.install ?? installPackages)(run, plan);
   phase(4, "Prepare service account and deployment files");
-  const account = await prepareAccount(run, directory);
+  const account = await prepareAccount(run, directory, serviceUser);
   log(`Service account: ${chalk.cyan(serviceUser)} (UID ${chalk.cyan(account.uid)}, GID ${chalk.cyan(account.gid)})`);
-  const serviceRun = asServiceUser(run);
+  const serviceRun = asServiceUser(run, serviceUser);
   await preflightDirectory(directory);
   await prepareDirectories(directory, account, rootOwner);
   // Migrate existing run artifacts once at setup, without following links outside data.
@@ -301,7 +313,10 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
 
   phase(5, "Verify Docker and the runner image");
   await checked(run, ["systemctl", "enable", "--now", "docker.service"], { inherit: true });
-  const dockerOptions = { cwd: directory, env: { DOCKER_CONFIG: join(directory, ".docker") } };
+  const dockerOptions = {
+    cwd: directory,
+    env: { DOCKER_CONFIG: join(directory, ".docker"), COMPOSE_PROJECT_NAME: projectName },
+  };
   await checked(serviceRun, ["docker", "--host", "unix:///var/run/docker.sock", "info"], dockerOptions);
   await checked(serviceRun, ["docker", "compose", "version"], dockerOptions);
   if (host) {
@@ -310,7 +325,18 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
   }
   await checked(
     serviceRun,
-    ["docker", "compose", "--env-file", ".env", "--file", "compose.yaml", "config", "--quiet"],
+    [
+      "docker",
+      "compose",
+      "--project-name",
+      projectName,
+      "--env-file",
+      ".env",
+      "--file",
+      "compose.yaml",
+      "config",
+      "--quiet",
+    ],
     dockerOptions
   );
 
@@ -329,6 +355,8 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
         "300s",
         "docker",
         "compose",
+        "--project-name",
+        projectName,
         "--env-file",
         ".env",
         "--file",
@@ -361,6 +389,8 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
       "90s",
       "docker",
       "compose",
+      "--project-name",
+      projectName,
       "--env-file",
       ".env",
       "--file",
@@ -380,11 +410,7 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
   status.health = "passed";
   log(chalk.green("Runner health check passed."));
   // Enable future runs only after configuration, service access and the live runner check succeed.
-  phase(7, "Apply timezone and enable schedules");
-  if (changeTimezone) {
-    log(`Setting VM timezone: ${chalk.cyan(timezone)}`);
-    await checked(run, ["timedatectl", "set-timezone", timezone]);
-  }
+  phase(7, "Enable instance schedules");
   await installCron(cron, rootOwner);
   await checked(run, ["systemctl", "enable", "--now", "cron.service"], { inherit: true });
   log(chalk.green("Setup complete. Configuration and credentials are stored in private files."));

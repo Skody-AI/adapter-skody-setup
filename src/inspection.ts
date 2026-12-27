@@ -3,12 +3,13 @@ import { createReadStream } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { chalk } from "zx";
-import { inspectAccount, serviceUser } from "./account.ts";
+import { inspectAccount } from "./account.ts";
 import { checked, type InstallPlan, type Run } from "./host.ts";
 import type { FileOwner } from "./files.ts";
 
 interface Inspection {
   directory: string;
+  serviceUser: string;
   executable: string;
   rootOwner: FileOwner;
   run: Run;
@@ -26,12 +27,12 @@ async function digest(path: string): Promise<string> {
 
 /** Inspect installation state only. Never write files, contact a registry, or read run artifacts. */
 export async function inspectSetup(options: Inspection): Promise<string[]> {
-  const { directory, executable, rootOwner, run, packages, env } = options;
+  const { directory, executable, rootOwner, run, packages, env, serviceUser } = options;
   const changes: string[] = [];
   if (packages.packages.length)
     changes.push(`Install missing packages: ${packages.packages.map((name) => chalk.cyan(name)).join(", ")}.`);
 
-  const account = await inspectAccount(run);
+  const account = await inspectAccount(run, serviceUser);
   if (!account) changes.push(`Create the ${chalk.cyan(serviceUser)} service account and grant Docker access.`);
   else {
     const groups = await checked(run, ["id", "--groups", "--name", serviceUser]);
@@ -56,6 +57,7 @@ export async function inspectSetup(options: Inspection): Promise<string[]> {
     ["run.sh", 0o755, rootOwner],
     ["compose.yaml", 0o644, rootOwner],
     ["cron.example", 0o644, rootOwner],
+    ["schedule.json", 0o644, rootOwner],
     [".env", 0o600, account],
     ["config/adapter.config.json", 0o600, account],
     ["secrets/skody-api-key", 0o600, account],

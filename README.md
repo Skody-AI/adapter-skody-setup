@@ -5,7 +5,7 @@ The executable is self-contained; no Node, Bun, or source checkout is required.
 
 ## Installation
 
-Have your facility timezone, ERP connection details and credentials, Skody tenant URL,
+Choose a short instance name (for example, `tenant-a`). Have your facility timezone, ERP connection details and credentials, Skody tenant URL,
 and integration API key ready. The VM needs network access to the ERP, Skody, and the image registry.
 
 1. Paste this into the Ubuntu terminal. It installs the download prerequisites, fetches the
@@ -28,370 +28,171 @@ and integration API key ready. The VM needs network access to the ERP, Skody, an
    published release; no GitHub account or browser is needed.
 
    Before continuing, check that `./adapter-skody-setup-linux-x64 --help` lists
-   `--apply`. If it does not, request an updated release from Skody.
+   `--instance`. If it does not, request an updated release from Skody.
 
-2. Inspect the host from the same terminal:
+2. Inspect a named instance from the same terminal (or omit `--instance` for the interactive selector):
 
    ```sh
-   sudo ./adapter-skody-setup-linux-x64
+   sudo ./adapter-skody-setup-linux-x64 --instance tenant-a
    ```
 
 3. Review the report, then install:
 
    ```sh
-   sudo ./adapter-skody-setup-linux-x64 --apply
+   sudo ./adapter-skody-setup-linux-x64 --instance tenant-a --apply
    ```
 
 Setup prompts for missing settings, installs Docker/Compose and cron, and checks
 ERP and Skody access before enabling the schedules. Look for **Runner health check
 passed** and **Setup complete**. Installation does not start a snapshot.
 
-Details: [VM preparation](#prepare-the-vm) · [Configuration](#download-and-run) ·
-[Scheduling](#first-snapshot-and-scheduling) · [Upgrades](#credentials-and-upgrades).
+## Named instances
 
-## How setup works
-
-The current runner supports JobBOSS.
-
-By default, setup inspects the installation and reports pending changes without
-prompts or changes. Rerun with `--apply` to install missing packages, set the VM timezone from
-the shop's `IANA_TIMEZONE`, enable Docker and cron at boot, and create the
-deployment files under `/opt/skody-adapter`. It verifies the first image pull and runs
-the container's health check when applying;
-the default public runner image needs no registry credentials. Applying again preserves configuration and run data.
-After those checks succeed, setup installs `/etc/cron.d/skody-adapter` with a daily
-snapshot at 01:00 (`0 1 * * *`) in the shop's timezone. A separate delta entry defaults
-to minutes 5, 25, and 45 (`5,25,45 * * * *`), keeping a 20-minute interval without
-starting at the same time as the 01:00 snapshot. Each delta invocation checks Skody's
-`deltaEnabled` flag and records a successful skip while it is false, without reading ERP data.
-Existing snapshot cron expressions are preserved. Use `--snapshot-schedule "<cron expression>"`
-to change it; `--schedule` remains an alias. `--delta-schedule` changes only the delta entry.
-Setup also installs its executable at `/opt/skody-adapter/adapter-skody-setup`.
-Its TypeScript `run` command owns the host launcher; `run.sh` only invokes it.
-Inspection uses root to read private configuration; applying uses root to provision the host.
-Setup creates a non-login `skody-adapter` service
-account in the `docker` group. Cron runs the launcher as that account, and Compose
-uses its numeric UID/GID for the container. Logs and artifacts have one owner,
-so routine runs need no ownership changes. Docker group membership grants
-[root-equivalent Docker access](https://docs.docker.com/engine/install/linux-postinstall/#manage-docker-as-a-non-root-user).
-This repository owns all host deployment templates and instructions. Canonical
-owns the runner image and its configuration contract.
-
-Setup ends with a colored summary of all managed files and directories, including
-the active cron file and optional Docker credentials. It reports missing, invalid,
-unusable or unreadable files, differing templates, permission repairs, and whether
-the runner health check passed, failed, or was not run. The summary also appears
-after failure and identifies the files to edit without printing their contents.
-Colors use `chalk` from `zx` and follow terminal support; redirected output stays
-plain unless color is explicitly forced.
-Startup shows the setup version as `sha-<12-character-commit>` and the commit date.
-Numbered phase headings distinguish configuration, host inspection, package installation,
-deployment preparation, image verification, the health check, and scheduling.
-Inspection runs only the first two phases. Paths, images, timezones and schedules
-are highlighted; failures identify the phase where setup stopped.
-
-## Prepare the VM
-
-Use Ubuntu Server 24.04 LTS in Hyper-V on Windows Server. On the Windows host,
-configure automatic VM startup and graceful shutdown:
-
-```powershell
-Set-VM -Name "SkodyAdapter" -AutomaticStartAction Start -AutomaticStopAction ShutDown
-```
-
-See [Hyper-V Set-VM](https://learn.microsoft.com/en-us/powershell/module/hyper-v/set-vm).
-Keep the VM clock synchronized. A fresh Ubuntu Server VM usually uses UTC; Hyper-V
-clock synchronization does not copy the Windows host's timezone. Setup uses the
-shop's `IANA_TIMEZONE` from the imported JSON or an explicit prompt to configure the
-VM timezone on `--apply`. Inspection shows the current and target zones first.
-This is a VM-wide setting and changes scheduling for every cron job on the VM.
-Cron then uses shop-local time and the zone's daylight-saving rules, without manual
-UTC conversions. The runner also requires the bundled mapping timezone to agree
-with the shop configuration.
-The VM supplies any required VPN route to the ERP and outbound HTTPS to Skody and
-the registry. Setup enables Docker and cron at boot after checking prerequisites.
-
-## Download and run
-
-For the basic commands, start with [Installation](#installation).
-The details below cover configuration, inspection, and unattended setup.
-
-With `--apply`, setup asks for missing shop IANA timezone (with no inherited VM default), SQL hostname, port, database, Windows
-domain and username, SQL password, Skody integration API key, and tenant URL.
-Custom private registries also prompt for a registry username/password. Secret input is hidden. SQL encryption and
-certificate verification are enabled by default.
-
-The timezone prompt offers eight common US choices: Eastern, Central, Mountain,
-Pacific, Phoenix, Anchorage, Adak, and Honolulu. Enter a menu number or type any
-supported [IANA timezone name](https://data.iana.org/time-zones/tzdb/zone1970.tab),
-such as `Europe/London`. Blank or invalid entries repeat the timezone prompt before
-asking for SQL credentials. No timezone is selected by default. Imported JSON is
-validated directly; an invalid file stops setup without prompting for replacements.
-
-Inspection checks installed packages, the VM timezone against the shop configuration, the service account and Docker group,
-Docker/cron startup and active state, the installed cron entry, deployment files and permissions, configured
-UID/GID, and whether the installed executable matches this release. It validates
-configuration syntax but does not log in, pull images, contact the ERP or Skody, inspect
-previous executions, or activate a schedule. Missing inputs are listed without
-prompting. `No local setup changes needed` describes installation state only;
-registry access and Compose configuration are verified when applying.
-Cron inspection checks the schedule syntax, launcher command, service user,
-ownership, permissions, and final newline in `/etc/cron.d/skody-adapter`. Missing
-or disabled entries are reported as pending changes. Schedule validation works
-before cron is installed and makes no host changes. Five time fields support
-numbers, month/weekday names, lists, ranges, and steps; standard `@daily`-style
-nicknames are also accepted. Other system/user crontabs are not managed.
-
-Skody supplies the tenant URL and integration API key. The default image is
-`skodypublicacr.azurecr.us/canonical/runner:stable` and can be pulled anonymously.
-No registry account, token, or password is needed for that image. The customer supplies the
-ERP credentials and connectivity. Establish any required VPN on the VM before
-running snapshots; setup does not configure Hyper-V, networking, or VPN access.
-
-To import an existing tenant JSON configuration instead of entering SQL settings:
+Each instance connects one ERP database to one Skody tenant. To integrate another
+database or tenant, run setup with another name:
 
 ```sh
-sudo ./adapter-skody-setup-linux-x64 \
+sudo ./adapter-skody-setup-linux-x64 --instance tenant-b --apply
+```
+
+Without `--instance`, interactive setup asks for a name on the first run. Later
+runs offer existing instances or **Add new instance**. Unattended setup always
+requires `--instance`; it never guesses which tenant to configure. Names contain
+1–18 lowercase letters, digits or hyphens and start with a letter. They are stable
+local identifiers, independent of the tenant URL.
+
+Instance `tenant-a` owns these resources:
+
+| Resource                             | Location or identity                    |
+| ------------------------------------ | --------------------------------------- |
+| Deployment                           | `/opt/skody-adapter/instances/tenant-a` |
+| Service account and Compose project  | `skody-adapter-tenant-a`                |
+| Tenant URL, image, runtime settings  | `.env` inside the deployment            |
+| ERP connection and facility timezone | `config/adapter.config.json`            |
+| Skody integration key                | `secrets/skody-api-key`                 |
+| Logs and snapshot artifacts          | `data/`                                 |
+| Overlap lock                         | `run.lock`                              |
+| Schedule settings                    | `schedule.json`                         |
+| Cron dispatch                        | `/etc/cron.d/skody-adapter-tenant-a`    |
+
+Docker and image layers are shared. Each instance has its own account, configuration,
+credentials, Docker client settings, locks and data. Different instances can run
+concurrently. The service accounts have Docker group membership, which grants
+[root-equivalent Docker access](https://docs.docker.com/engine/install/linux-postinstall/#manage-docker-as-a-non-root-user);
+these instances are operational separation on a trusted host, not a security boundary
+between mutually untrusted administrators.
+
+Setup does not migrate old unnamed development installations. Remove or disable
+their schedules explicitly before replacing them with named instances.
+
+## Configuration and checks
+
+The current runner supports JobBOSS. For unattended installation, supply private
+files and the target tenant explicitly:
+
+```sh
+sudo ./adapter-skody-setup-linux-x64 --instance tenant-a --apply \
   --config ./adapter.config.json \
-  --skody-url https://customer.example.invalid
-# Rerun the same command with --apply after reviewing the report.
+  --api-key-file ./skody-api-key \
+  --skody-url https://your-tenant.example.com
 ```
 
-The JSON uses the same `version`, `IANA_TIMEZONE`, and `ERP_CONNECTION` structure
-as the runner. Other sections, including `VPN`, are preserved. See
-[the example](templates/adapter.config.example.json). Existing VPN settings are
-not interpreted by setup or the runner.
+Use [the configuration example](templates/adapter.config.example.json) as a reference.
+Each config contains one `ERP_CONNECTION` and its facility's `IANA_TIMEZONE`.
+Keep input files private. Setup preserves existing configuration and credentials;
+to change them, edit the indicated instance files and rerun setup with its name.
+Passing conflicting replacement settings stops setup instead of overwriting them.
 
-For unattended setup, supply files for configuration and the integration key.
-Keep the input files private; their contents include credentials.
+Inspection reads private files as root and reports pending changes. Only `--apply`
+installs packages, enables Docker/cron, creates the account and files, verifies the
+image, and runs the runner's health check. The check validates configuration,
+storage, ERP access and Skody access without extracting or publishing a snapshot.
+Setup enables this instance's schedules only after the check passes.
+
+Every invocation prints the Git SHA and commit date (except quiet scheduled checks).
+Numbered phases and a colored summary show all managed files, permission problems,
+and the health-check result. Secrets are not printed. Fix the reported files and
+rerun `--instance tenant-a --apply`; setup does not guess ERP credentials or repair
+customer connection settings automatically.
+
+## Scheduling and manual runs
+
+The default snapshot schedule is `0 1 * * *` (01:00 daily). Delta invocations default
+to `5,25,45 * * * *`. Both use the selected instance's facility timezone; setup
+never changes the host timezone. Configure schedules independently:
 
 ```sh
-sudo ./adapter-skody-setup-linux-x64 \
-  --config ./adapter.config.json \
-  --api-key-file ./integration-key \
-  --skody-url https://customer.example.invalid
-# Rerun the same command with --apply to install.
+sudo ./adapter-skody-setup-linux-x64 --instance tenant-a --apply \
+  --snapshot-schedule "15 2 * * *" --delta-schedule "5,25,45 * * * *"
 ```
 
-`--apply` authorizes package installation, service-account provisioning, service activation, file
-creation, the first image pull, and enabling the reviewed cron schedule. There is no additional confirmation flag or prompt.
-For unattended use, supply every required input; missing inputs fail without a terminal.
-Credentials are read from prompts or files, never
-passed as command arguments or printed in the setup summary.
+Omitted schedules preserve installed timing; `--schedule` is an alias for
+`--snapshot-schedule`. Five-field cron expressions, names, lists, ranges, steps and
+standard nicknames are supported. Syntax validation does not guarantee a date will
+exist (for example, February 31).
 
-For development with a built or loaded image, add
-`--image skody-canonical-runner:local --pull-policy never` and omit the registry
-credential options. `always` is the default; published images currently require x64.
+The managed cron file wakes the launcher each minute. Before creating logs or
+contacting Docker or Skody, the launcher checks `schedule.json` in the facility's
+timezone. Times skipped by daylight-saving changes are skipped; a repeated local
+minute runs at most once. Missed runs while the host is down are not replayed.
+`@reboot` runs once per host boot. A due run that overlaps another run of the same
+instance is skipped. Different instances have independent locks.
 
-## Installed files
-
-| File or directory              | Purpose                                                            | Owner and mode        |
-| ------------------------------ | ------------------------------------------------------------------ | --------------------- |
-| `.env`                         | Image, pull policy, Skody URL, timeout, retention, runtime UID/GID | skody-adapter, `0600` |
-| `config/adapter.config.json`   | ERP connection, credentials, timezone                              | skody-adapter, `0600` |
-| `secrets/skody-api-key`        | Supplied integration key only                                      | skody-adapter, `0600` |
-| `compose.yaml`, `cron.example` | Container settings and an inactive schedule example                | root, `0644`          |
-| `run.sh`                       | Compatibility wrapper for the run command                          | root, `0755`          |
-| `adapter-skody-setup`          | Installed executable, including Bun and launcher                   | root, `0755`          |
-| `config/`, `secrets/`, `data/` | Private configuration and persistent run data                      | skody-adapter, `0700` |
-| `.docker/`                     | Deployment-specific Docker client settings                         | skody-adapter, `0700` |
-| `.docker/config.json`          | Optional Docker client settings and private-registry credentials   | skody-adapter, `0600` |
-| `run.lock`                     | Shared setup/launcher lock                                         | skody-adapter, `0600` |
-
-The active schedule is `/etc/cron.d/skody-adapter`, owned by root with mode `0644`.
-`cron.example` remains a reference; setup reads the active file when preserving timing.
-
-The deployment directory and executable remain root-owned. Setup records the
-service account's allocated `RUNNER_UID` and `RUNNER_GID` in `.env`; these are
-managed by setup and need no manual editing. The container runs with those IDs.
-Configuration and secrets are mounted
-read-only. Mapping is bundled inside the adapter image; there is no host mapping
-file. Each execution's logs and artifacts remain together under
-`data/runs/<executionId>/`, with cleanup handled by the runner.
-
-On `--apply` reruns, setup creates missing files and repairs their permissions, including
-ownership of existing run data. It keeps
-existing config, credentials, and schedules. Differing Compose/launcher files
-require the explicit upgrade below. Supplying a different config, key, URL, image,
-or pull policy stops setup instead of silently
-replacing that setting. Edit the installed file explicitly when changing it;
-the next execution reads it again. Setup is for provisioning, not upgrading an
-existing deployment's templates. Run one setup process at a time.
-The installed executable is replaced atomically by the setup release being run;
-an active invocation keeps its original executable.
-
-## First snapshot and scheduling
-
-With `RUNNER_PULL_POLICY=always`, setup with `--apply` pulls before reporting success.
-The public runner image needs no login; custom private registries use supplied or saved credentials.
-Each scheduled invocation pulls again while holding the deployment lock. A failed
-pull or five-minute timeout records a startup failure and stops; cached images are
-never used after a failed pull. With `never`, build or load the image yourself;
-setup fails if it is missing.
-
-Setup validates Compose configuration and runs the installed image with `--check`
-as the service account, using the same mounts and settings as scheduled runs.
-The check validates configuration, integration key format, bundled mapping,
-writable storage, ERP access, and authenticated access to Skody's
-`/api/integrations/canonical/v1/config`. For the current JobBOSS runner, the ERP
-check connects to the configured SQL database and executes `SELECT 1`.
-It prints each result. The runner allows up to 60 seconds (less if its configured
-execution deadline is lower); setup also bounds startup and the check with a
-90-second outer timeout. No ERP records are extracted, no data or diagnostics are
-uploaded, and existing run history is preserved. A private storage probe is
-created and removed.
-
-Only after a successful check does setup set the timezone and install the proposed
-schedule. A failed check exits unsuccessfully and leaves any existing schedule
-unchanged; correct the reported issue and rerun `--apply`.
-The check confirms connection and authentication, but does not verify access to
-every ERP table or snapshot publication. Setup does not launch a snapshot.
-To repeat only the health check using the installed image:
+Run a snapshot manually with the instance's wrapper:
 
 ```sh
-cd /opt/skody-adapter
-sudo -u skody-adapter env DOCKER_CONFIG=/opt/skody-adapter/.docker \
-  flock --exclusive --nonblock run.lock timeout --kill-after=30s 90s \
-  docker compose --env-file .env --file compose.yaml \
-  run --rm --no-deps --pull never -T adapter --check
+sudo -u skody-adapter-tenant-a /opt/skody-adapter/instances/tenant-a/run.sh
+sudo -u skody-adapter-tenant-a /opt/skody-adapter/instances/tenant-a/run.sh --mode delta
 ```
 
-To verify a full snapshot before the next scheduled invocation:
+Delta invocations check Skody's `deltaEnabled` flag. Disabled delta execution
+records a successful skip without reading ERP data; unsupported enabled delta
+execution fails rather than becoming a snapshot. Both modes share that instance's lock.
 
-```sh
-sudo -u skody-adapter /opt/skody-adapter/run.sh --mode snapshot
-sudo ls -lt /opt/skody-adapter/data/runs/
-```
+To pause one instance, remove its file from `/etc/cron.d/` and wait for any active
+run to finish. Its timing remains in `schedule.json`; setup `--apply` re-enables it.
+Do not stop the host cron service to pause just one tenant.
 
-The equivalent direct command is
-`sudo -u skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode snapshot`. It reads the installed `.env`,
-uses the existing lock across pull and execution, captures console output, and
-writes/uploads launcher diagnostics as NDJSON. Success produces one brief completion
-record with execution ID and duration; overlap produces one brief skip record.
-Only failures include captured console output in the structured record. Raw output
-remains in `console.log`, without terminal color codes. Manual runs also stream output
-to the terminal; cron keeps runner output in the log files. Setup health checks and manual
-runs enable runner colors on terminals, accept `FORCE_COLOR=0` through `3`, and honor
-`NO_COLOR` as an explicit opt-out. Pass these variables after `sudo` when needed,
-for example `sudo NO_COLOR=1 ./adapter-skody-setup-linux-x64 --apply`.
-The command never prompts or installs packages.
-`run --directory /path/to/deployment` selects another deployment directory.
-The launcher reads literal dotenv assignments; exported settings take precedence except
-the runtime UID/GID, which always match the launcher. Running the launcher as root
-is rejected before creating files; use the service account for manual runs too.
-Normal container diagnostics and run-folder cleanup remain in the container.
-The launcher's completion record does not replace the runner's snapshot outcome.
+Interactive runner output uses the server's shared log formatter. Setup forwards
+terminal color support; `FORCE_COLOR=1` enables colors and `NO_COLOR=1` disables
+them. With sudo, place the variable after sudo, for example
+`sudo FORCE_COLOR=1 ./adapter-skody-setup-linux-x64 --instance tenant-a --apply`.
+Saved console logs and NDJSON remain plain. Logs live under `data/runs/<execution-id>/`.
 
-A real run publishes data to the configured tenant. Check that execution's
-`console.log`, `diagnostics.ndjson`, and `status.json`. To inspect or change the
-schedule, use the same inspect/apply flow:
+## Images, updates and host requirements
 
-```sh
-sudo /opt/skody-adapter/adapter-skody-setup --snapshot-schedule "0 1 * * *" --delta-schedule "5,25,45 * * * *"
-sudo /opt/skody-adapter/adapter-skody-setup --snapshot-schedule "0 1 * * *" --delta-schedule "5,25,45 * * * *" --apply
-timedatectl
-```
+The default image is `skodypublicacr.azurecr.us/canonical/runner:stable`; pulls are
+anonymous. Use `--image` for a supplied image or `--pull-policy never` for a local
+build. For an existing instance, edit `ADAPTER_IMAGE` and `RUNNER_PULL_POLICY` in
+its `.env` explicitly. Installed settings take precedence over ambient shell
+variables, and the launcher selects the instance's Compose project explicitly.
 
-The schedule selects the operation by passing `--mode`; no API call chooses the mode.
-Setup applies the shop timezone before installing the cron entries. If setting the
-timezone fails, setup stops without installing or enabling the proposed schedule.
-The installed cron file has two active entries:
+Private registries require `--registry-username` and `--registry-password-file`.
+Credentials persist in the instance's private `.docker/config.json` and are not
+mounted into the runner. The public registry needs no Docker credentials; setup
+removes an obsolete login for that registry before pulling anonymously.
 
-```cron
-0 1 * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode snapshot
-# Delta execution is controlled by Skody's deltaEnabled flag.
-5,25,45 * * * * skody-adapter /opt/skody-adapter/adapter-skody-setup run --mode delta
-```
+Download a newer executable and apply it to each named instance you want to update.
+Setup replaces the installed executable while preserving configuration and run data.
+It refuses changed launcher/Compose templates and identifies the files to replace;
+templates contain instance placeholders, so use the selected instance's rendered
+values when reviewing an upgrade. There is no automatic migration of unnamed setups.
 
-Omitting `--mode` still runs a snapshot. A delta invocation pulls and starts the same
-container, then calls `GET /api/integrations/canonical/v1/config` with the integration
-API key. The server currently returns `{"deltaEnabled":false}` for every tenant.
-The container records `execution.skipped` with reason `delta_disabled` and exits `0`.
-Unavailable or invalid responses fail the run; they never trigger a snapshot.
-A future `true` response also fails with this image until delta processing is implemented.
-`IANA_TIMEZONE` stays in local `adapter.config.json`; the API only returns the delta flag.
-Both modes share the deployment, data directories, and overlap locks. Overlapping
-invocations skip immediately. Delta's server-owned checkpoint and ingestion API are
-separate follow-up work.
-Verify the next scheduled execution after a VM reboot. Configure Hyper-V VM automatic
-startup separately on the Windows host.
-Valid customer cron expressions, comments, and environment lines are preserved. Setup repairs
-an old `root` job to use `skody-adapter` and adds `--mode snapshot` to legacy entries.
-An existing twenty-minute schedule remains twenty-minute snapshots until explicitly changed.
-Invalid schedules, duplicate entries for one mode, and
-unexpected commands stop setup for correction; supported commands are the installed
-executable's `run` command and the existing `run.sh` wrapper. Syntax validation
-does not guarantee a calendar expression will ever match (for example, February 31).
-To pause snapshots, comment out their entry; inspection will report the missing active
-job, and a subsequent `--apply` will enable the daily default unless a snapshot schedule is supplied.
+PROD `stable` changes through canonical's approved
+[release workflow](https://github.com/Skody-AI/canonical/blob/master/runner/README.release.md).
+Pin or roll back one instance by changing its image to a supplied `sha-<12>` tag.
+The next invocation pulls the selected image; running containers continue unchanged.
 
-## Credentials and upgrades
+Use Ubuntu Server 24.04 LTS x64 with systemd. Keep the clock synchronized and ensure
+the VM starts automatically after a host reboot. Configure Hyper-V automatic startup
+on the Windows host separately. Network access is required to the ERP, tenant API,
+Ubuntu/Docker package repositories, and the registry's login and blob-layer endpoints.
 
-Deploy the server's `/config` endpoint first, then release the runner image with
-`--check` support and the delta flag check, then upgrade setup. Older servers/images
-cannot perform this check: setup stops before installing the proposed schedule.
-Setup upgrades preserve the installed image reference and existing snapshot cron expression.
-Applying enables a previously commented delta entry, preserving its schedule, so the
-container can check the server flag. The server currently keeps delta processing disabled.
-Applying a timezone correction changes that expression's UTC execution time to match
-the shop's local time. Review the reported timezone change before applying an upgrade.
-
-For the public runner registry, `--apply` removes previously saved Docker login credentials
-before pulling anonymously. Omit the registry credential flags when upgrading an old installation.
-Expired credentials can otherwise interfere with anonymous access. The Skody integration API key
-is still required for tenant access and remains in `secrets/skody-api-key`.
-
-For a custom private registry, supply `--registry-username` and `--registry-password-file`.
-Docker authentication persists in `/opt/skody-adapter/.docker/config.json` for unattended cron runs.
-The file is never mounted in the container and remains private. Reruns reuse installed private-registry
-credentials; supplying replacement credentials updates Docker authentication after `--apply`.
-
-For an existing deployment, stop `cron.service` temporarily and wait for the active run
-(this pauses other cron jobs on this VM too). Keep the installed cron entry so setup
-can preserve its timing.
-Back up `run.sh`, `compose.yaml`, and `.env` in a root-only directory. Replace
-`run.sh` and `compose.yaml` with this release's [templates](templates/), retaining
-root ownership and modes `0755` and `0644`. Edit `.env` to set the supplied ACR
-image and `RUNNER_PULL_POLICY=always` (or `never` for local development).
-Keep `config/`, `secrets/`, and `data/`. Inspect with this standalone setup release, then rerun with `--apply` to
-install the executable, create the service account, and transfer ownership of
-configuration, credentials, the host lock, and existing run data. Setup updates
-only `RUNNER_UID`/`RUNNER_GID` in the existing `.env` and preserves customer settings.
-Setup repairs `/etc/cron.d/skody-adapter` to use `skody-adapter`, preserves its timing,
-and enables cron as part of `--apply`. Verify a snapshot with
-`sudo -u skody-adapter /opt/skody-adapter/run.sh`. Entries in other cron files or user
-crontabs must be migrated manually; old entries running as root will fail with instructions.
-Setup refuses stale or customized
-launcher/Compose templates so it cannot report success while pulling remains disabled.
-
-`stable` changes only through a Skody-approved PROD promotion from canonical's
-[release workflows](https://github.com/Skody-AI/canonical/blob/master/runner/README.release.md).
-Partners test DEV images by passing `--image skodypublicdevacr.azurecr.us/canonical/runner:sha-<12>`
-and `--pull-policy always` to setup, with separate DEV pull credentials. Existing
-installations must explicitly change `ADAPTER_IMAGE` and `RUNNER_PULL_POLICY` in
-`.env` before inspecting and applying setup. DEV has no moving tag.
-
-To pin or roll back one deployment,
-edit `.env` to use a supplied `sha-<12>` image tag. Keep `RUNNER_PULL_POLICY=always`
-to check availability each run. Images are retained; check
-`docker system df` and remove unused versions deliberately.
-
-## Docker installation
-
-Fresh hosts use [Docker's official Ubuntu APT instructions](https://docs.docker.com/engine/install/ubuntu/),
-including its signed repository and Compose plugin. Existing working Engine and
-Compose installations are reused. Ubuntu's `docker.io` uses Ubuntu's
-`docker-compose-v2` package when Compose is missing. Other conflicting or unknown
-runtime installations require operator resolution; setup never removes them.
-
-The launcher uses `flock` from `util-linux`, GNU `timeout` (Ubuntu's coreutils),
-and the executable's embedded Bun runtime. Setup also installs `curl`, `cron`,
-and CA certificates. `jq` is no longer required.
-Installation needs access to Ubuntu package repositories and, when installing
-Docker CE, `download.docker.com`. The deployment uses the local system Docker
-daemon, not Docker Desktop or a remote Docker context. Allow outbound HTTPS to the
-ACR login server and the Azure Government blob layer endpoints supplied by Skody,
-as well as the tenant API. A registry hostname alone is insufficient for image downloads.
+Fresh hosts install Docker using its official signed Ubuntu APT repository. Working
+Docker/Compose installations are reused; conflicting runtimes require operator
+resolution. The installer provisions the local daemon and does not remove existing
+runtime packages. It also installs cron, tzdata, curl, CA certificates and util-linux.
+No Node, Bun, libatomic or jq installation is required for the executable.
 
 ## Develop and release
 
@@ -418,7 +219,7 @@ node src/cli.ts --help
 
 Host provisioning requires the standalone executable so setup can install its
 embedded runtime. For launcher development, use
-`node src/cli.ts run --directory /path/to/test-deployment` with a test configuration.
+`node src/cli.ts run --instance test --directory /path/to/test-deployment` with a test configuration.
 
 Tests are TypeScript and simulate package/service commands. They write fixtures
 only under `.agent/temp/`; they do not install Docker or change host services.
@@ -426,10 +227,12 @@ The separate integration test exercises real package/service commands inside a
 fresh Ubuntu 24.04 container. It checks that inspection leaves a fresh host untouched,
 then installs Docker and Compose using the packaged
 installer, checks private file ownership, runs a fixture adapter through Compose,
-checks overlap and failure diagnostics, migrates old files and root cron entries, and verifies services
+checks overlap and failure diagnostics, runs two tenant instances independently, and verifies services
 and an actual setup-configured cron invocation after restarting the container. It also
-checks schedule validation, shop timezone configuration and reboot persistence,
+checks schedule validation, independent facility timezones and reboot persistence,
 and that inspection never changes the timezone or installs the proposed schedule.
+Real terminal sessions cover instance selection, configuration and hidden-secret prompts,
+the Docker health check, adding another instance, reruns, and cancellation.
 The fixture checks shared-file cleanup permissions;
 canonical's actual ERP extraction and retention rules remain covered in canonical.
 
@@ -445,8 +248,8 @@ The build downloads Bun's license notice from the matching release tag on GitHub
 Bun's automatic loading of `.env`, `bunfig.toml`, `tsconfig.json`, and `package.json`
 is disabled in the executable; the launcher explicitly reads its deployment configuration.
 
-The integration test requires a local Linux Docker Engine and internet access to
-Ubuntu/Docker package repositories and Docker Hub. It first checks the executable
+The integration test requires a local Linux Docker Engine, `script` from util-linux,
+and internet access to Ubuntu/Docker package repositories and Docker Hub. It first checks the executable
 on unmodified `ubuntu:24.04`, before installing any packages. It then adds systemd and boots a **privileged**
 container with a private cgroup namespace and its own Docker daemon. It mounts no
 host socket, directories, or credentials. Privileged containers share the host
@@ -462,7 +265,7 @@ third-party notices, Bun license notice, and archive checksum. The bundled ESM s
 use the compiler flags in [build-exe.ts](scripts/build-exe.ts), including `BUILD_STANDALONE=true`.
 `BUN_LICENSE.md` identifies the embedded Bun version and links its source and rebuild instructions.
 `--version` reports one JSON record with the full Git commit SHA, commit date, build
-date, and a `dirty` flag; no manual release version is needed. Other invocations
+date, and a `dirty` flag; no manual release version is needed. Interactive and manual invocations
 print the SHA and commit date at startup. Builds with local changes are marked
 `(local changes)` so they can be distinguished from the committed version.
 The build reads Git automatically. For builds from a source archive or inside a
@@ -499,8 +302,7 @@ Merging monorepo changes alone does not update the downloadable installer;
 synchronize and publish before directing partners to it.
 
 Edit deployment templates directly in [templates/](templates/); they are embedded
-at build time. New cron examples invoke the executable directly, while `run.sh`
-keeps existing cron entries working. Maintain the logging helpers as ordinary
+at build time. Instance placeholders are rendered during setup. Cron and `run.sh` pass the selected instance explicitly. Maintain the logging helpers as ordinary
 TypeScript in this repository; no logging generation or synchronization step is needed.
 Builds bundle third-party license texts;
 `licenses/zx-8.8.0.txt` retains the notices for dependencies embedded inside zx.
