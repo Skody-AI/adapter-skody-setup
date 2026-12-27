@@ -6,10 +6,18 @@ import { setTimeout as pause } from "node:timers/promises";
 // An ERP-free fixture: exercise the installed Compose mounts and numeric identity.
 // Canonical's extraction, API and retention algorithms have their own tests.
 assert.notEqual(process.getuid!(), 0);
-assert.deepEqual(process.argv.slice(2), ["--mode", "snapshot"]);
 const config = JSON.parse(await readFile("/config/adapter.config.json", "utf8"));
 assert.equal(config.ERP_SCHEMA, "jobboss");
 assert.equal((await readFile("/run/secrets/skody-api-key", "utf8")).trim(), "integration-fixture-key");
+if (process.argv.length === 3 && process.argv[2] === "--check") {
+  const control = JSON.parse(await readFile("/data/integration-control.json", "utf8"));
+  await writeFile("/data/integration-check.json", JSON.stringify({ uid: process.getuid!(), gid: process.getgid!() }), {
+    mode: 0o600,
+  });
+  console.log(control.checkFails ? "Fixture health check failed." : "Fixture health check passed.");
+  process.exit(control.checkFails ? 1 : 0);
+}
+assert.deepEqual(process.argv.slice(2), ["--mode", "snapshot"]);
 const id = process.env.RUNNER_EXECUTION_ID!;
 assert.match(id, /^[a-f0-9-]{36}$/);
 const directory = join("/data/runs", id);

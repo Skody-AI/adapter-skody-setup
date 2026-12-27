@@ -1,13 +1,63 @@
 # Skody adapter setup
 
-Prepare an **Ubuntu Server 24.04 LTS VM with systemd** for the Skody JobBOSS
-snapshot container. The Linux executable includes Bun and the application dependencies;
-the customer host needs no Node or Bun installation or source checkout.
+Install and schedule a Skody ERP adapter on **Ubuntu Server 24.04 LTS (x64) with systemd**.
+The executable is self-contained; no Node, Bun, or source checkout is required.
+
+## Installation
+
+Have your facility timezone, ERP connection details and credentials, Skody tenant URL,
+and integration API key ready. The VM needs network access to the ERP, Skody, and the image registry.
+
+1. Paste this into the Ubuntu terminal. It installs the download prerequisites, fetches the
+   [latest published release](https://github.com/Skody-AI/adapter-skody-setup/releases/latest),
+   verifies its checksum, and prints its version:
+
+   ```sh
+   sudo apt-get update &&
+   sudo apt-get install --yes ca-certificates curl &&
+   mkdir -p skody-setup-download &&
+   cd skody-setup-download &&
+   curl -fLO https://github.com/Skody-AI/adapter-skody-setup/releases/latest/download/adapter-skody-setup-linux-x64.tar.gz &&
+   curl -fLO https://github.com/Skody-AI/adapter-skody-setup/releases/latest/download/SHA256SUMS &&
+   sha256sum --check SHA256SUMS &&
+   tar -xzf adapter-skody-setup-linux-x64.tar.gz &&
+   ./adapter-skody-setup-linux-x64 --version
+   ```
+
+   Each step stops if the previous one fails. These URLs always select the latest
+   published release; no GitHub account or browser is needed.
+
+   Before continuing, check that `./adapter-skody-setup-linux-x64 --help` lists
+   `--apply`. If it does not, request an updated release from Skody.
+
+2. Inspect the host from the same terminal:
+
+   ```sh
+   sudo ./adapter-skody-setup-linux-x64
+   ```
+
+3. Review the report, then install:
+
+   ```sh
+   sudo ./adapter-skody-setup-linux-x64 --apply
+   ```
+
+Setup prompts for missing settings, installs Docker/Compose and cron, and checks
+ERP and Skody access before enabling the schedules. Look for **Runner health check
+passed** and **Setup complete**. Installation does not start a snapshot.
+
+Details: [VM preparation](#prepare-the-vm) · [Configuration](#download-and-run) ·
+[Scheduling](#first-snapshot-and-scheduling) · [Upgrades](#credentials-and-upgrades).
+
+## How setup works
+
+The current runner supports JobBOSS.
 
 By default, setup inspects the installation and reports pending changes without
 prompts or changes. Rerun with `--apply` to install missing packages, set the VM timezone from
 the shop's `IANA_TIMEZONE`, enable Docker and cron at boot, and create the
-deployment files under `/opt/skody-adapter`. It verifies the first image pull when applying;
+deployment files under `/opt/skody-adapter`. It verifies the first image pull and runs
+the container's health check when applying;
 the default public runner image needs no registry credentials. Applying again preserves configuration and run data.
 After those checks succeed, setup installs `/etc/cron.d/skody-adapter` with a daily
 snapshot at 01:00 (`0 1 * * *`) in the shop's timezone. A separate delta entry defaults
@@ -26,6 +76,19 @@ so routine runs need no ownership changes. Docker group membership grants
 [root-equivalent Docker access](https://docs.docker.com/engine/install/linux-postinstall/#manage-docker-as-a-non-root-user).
 This repository owns all host deployment templates and instructions. Canonical
 owns the runner image and its configuration contract.
+
+Setup ends with a colored summary of all managed files and directories, including
+the active cron file and optional Docker credentials. It reports missing, invalid,
+unusable or unreadable files, differing templates, permission repairs, and whether
+the runner health check passed, failed, or was not run. The summary also appears
+after failure and identifies the files to edit without printing their contents.
+Colors use `chalk` from `zx` and follow terminal support; redirected output stays
+plain unless color is explicitly forced.
+Startup shows the setup version as `sha-<12-character-commit>` and the commit date.
+Numbered phase headings distinguish configuration, host inspection, package installation,
+deployment preparation, image verification, the health check, and scheduling.
+Inspection runs only the first two phases. Paths, images, timezones and schedules
+are highlighted; failures identify the phase where setup stopped.
 
 ## Prepare the VM
 
@@ -50,17 +113,8 @@ the registry. Setup enables Docker and cron at boot after checking prerequisites
 
 ## Download and run
 
-Download `adapter-skody-setup-linux-x64.tar.gz` and `SHA256SUMS` from
-[GitHub Releases](https://github.com/Skody-AI/adapter-skody-setup/releases).
-For the recommended x64 Ubuntu VM:
-
-```sh
-sha256sum --check SHA256SUMS
-tar -xzf adapter-skody-setup-linux-x64.tar.gz
-sudo ./adapter-skody-setup-linux-x64
-# Review the report, then apply in a separate invocation:
-sudo ./adapter-skody-setup-linux-x64 --apply
-```
+For the basic commands, start with [Installation](#installation).
+The details below cover configuration, inspection, and unattended setup.
 
 With `--apply`, setup asks for missing shop IANA timezone (with no inherited VM default), SQL hostname, port, database, Windows
 domain and username, SQL password, Skody integration API key, and tenant URL.
@@ -77,7 +131,7 @@ validated directly; an invalid file stops setup without prompting for replacemen
 Inspection checks installed packages, the VM timezone against the shop configuration, the service account and Docker group,
 Docker/cron startup and active state, the installed cron entry, deployment files and permissions, configured
 UID/GID, and whether the installed executable matches this release. It validates
-configuration syntax but does not log in, pull images, contact SQL or Skody, inspect
+configuration syntax but does not log in, pull images, contact the ERP or Skody, inspect
 previous executions, or activate a schedule. Missing inputs are listed without
 prompting. `No local setup changes needed` describes installation state only;
 registry access and Compose configuration are verified when applying.
@@ -173,11 +227,36 @@ The public runner image needs no login; custom private registries use supplied o
 Each scheduled invocation pulls again while holding the deployment lock. A failed
 pull or five-minute timeout records a startup failure and stops; cached images are
 never used after a failed pull. With `never`, build or load the image yourself;
-setup reports if it is missing.
+setup fails if it is missing.
 
-Setup validates Compose configuration and enables the schedule after its checks
-succeed. It does not contact the ERP or Skody API or launch an immediate run.
-To verify a run before the next scheduled invocation:
+Setup validates Compose configuration and runs the installed image with `--check`
+as the service account, using the same mounts and settings as scheduled runs.
+The check validates configuration, integration key format, bundled mapping,
+writable storage, ERP access, and authenticated access to Skody's
+`/api/integrations/canonical/v1/config`. For the current JobBOSS runner, the ERP
+check connects to the configured SQL database and executes `SELECT 1`.
+It prints each result. The runner allows up to 60 seconds (less if its configured
+execution deadline is lower); setup also bounds startup and the check with a
+90-second outer timeout. No ERP records are extracted, no data or diagnostics are
+uploaded, and existing run history is preserved. A private storage probe is
+created and removed.
+
+Only after a successful check does setup set the timezone and install the proposed
+schedule. A failed check exits unsuccessfully and leaves any existing schedule
+unchanged; correct the reported issue and rerun `--apply`.
+The check confirms connection and authentication, but does not verify access to
+every ERP table or snapshot publication. Setup does not launch a snapshot.
+To repeat only the health check using the installed image:
+
+```sh
+cd /opt/skody-adapter
+sudo -u skody-adapter env DOCKER_CONFIG=/opt/skody-adapter/.docker \
+  flock --exclusive --nonblock run.lock timeout --kill-after=30s 90s \
+  docker compose --env-file .env --file compose.yaml \
+  run --rm --no-deps --pull never -T adapter --check
+```
+
+To verify a full snapshot before the next scheduled invocation:
 
 ```sh
 sudo -u skody-adapter /opt/skody-adapter/run.sh --mode snapshot
@@ -244,7 +323,8 @@ job, and a subsequent `--apply` will enable the daily default unless a snapshot 
 ## Credentials and upgrades
 
 Deploy the server's `/config` endpoint first, then release the runner image with
-the delta flag check, then upgrade setup. Older servers/images cannot perform this check.
+`--check` support and the delta flag check, then upgrade setup. Older servers/images
+cannot perform this check: setup stops before installing the proposed schedule.
 Setup upgrades preserve the installed image reference and existing snapshot cron expression.
 Applying enables a previously commented delta entry, preserving its schedule, so the
 container can check the server flag. The server currently keeps delta processing disabled.
@@ -376,7 +456,15 @@ third-party notices, Bun license notice, and archive checksum. The bundled ESM s
 (`adapter-skody-setup.mjs`) is included for recompiling with a modified Bun runtime;
 use the compiler flags in [build-exe.ts](scripts/build-exe.ts), including `BUILD_STANDALONE=true`.
 `BUN_LICENSE.md` identifies the embedded Bun version and links its source and rebuild instructions.
-`--version` reports the Git commit SHA, commit date, and build date; no manual release version is needed.
+`--version` reports one JSON record with the full Git commit SHA, commit date, build
+date, and a `dirty` flag; no manual release version is needed. Other invocations
+print the SHA and commit date at startup. Builds with local changes are marked
+`(local changes)` so they can be distinguished from the committed version.
+The build reads Git automatically. For builds from a source archive or inside a
+container without `.git`, provide both `SOURCE_REVISION` (full SHA) and
+`GIT_COMMIT_DATE` (ISO timestamp), plus `SOURCE_DIRTY=true` for modified source.
+These values are embedded at build time. Builds without Git or explicit metadata
+report `uncommitted` with an unavailable commit date.
 
 The monorepo's Adapter Setup CI workflow runs when setup source, build scripts,
 templates, tests, dependencies, TypeScript configuration, or either setup workflow

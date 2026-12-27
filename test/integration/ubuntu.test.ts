@@ -61,7 +61,7 @@ test(
     };
     const read = (path: string) => checked("cat", path);
     const timezone = () => checked("timedatectl", "show", "--property=Timezone", "--value");
-    const setControl = async (value: { wait?: boolean; remove?: string[] }) => {
+    const setControl = async (value: { wait?: boolean; remove?: string[]; checkFails?: boolean }) => {
       const path = `${deployment}/data/integration-control.json`;
       // The running fixture must never read JSON while it is being rewritten.
       await put(`${path}.next`, JSON.stringify(value));
@@ -168,7 +168,7 @@ test(
     await checked("groupadd", "--system", "integration-reserved");
 
     console.log("Running the standalone installer with real package and service commands.");
-    const install = await inside(
+    const installArgs = [
       "/fixture/setup",
       "--config",
       "/fixture/adapter.config.json",
@@ -185,16 +185,38 @@ test(
       "0 0 31 2 *",
       "--delta-schedule",
       "0 0 31 2 *",
-      "--apply"
-    );
+      "--apply",
+    ];
+    const missingImage = await inside(...installArgs);
+    await writeFile(join(temporary, "missing-image.log"), missingImage.stdout + missingImage.stderr);
+    assert.notEqual(missingImage.exitCode, 0);
+    assert.match(missingImage.stderr, /not present locally/);
+    assert.notEqual((await inside("test", "-e", "/etc/cron.d/skody-adapter")).exitCode, 0);
+    assert.equal(await timezone(), originalTimezone);
+    // Docker is now provisioned; build the local fixture before a successful setup check.
+    await checked("docker", "build", "--tag", "skody-integration-runner:local", "/fixture/runner");
+    await setControl({ checkFails: true });
+    const failedCheck = await inside(...installArgs);
+    await writeFile(join(temporary, "failed-check.log"), failedCheck.stdout + failedCheck.stderr);
+    assert.notEqual(failedCheck.exitCode, 0);
+    assert.match(failedCheck.stdout, /Fixture health check failed/);
+    assert.notEqual((await inside("test", "-e", "/etc/cron.d/skody-adapter")).exitCode, 0);
+    assert.equal(await timezone(), originalTimezone);
+    await setControl({});
+    const install = await inside(...installArgs);
     await writeFile(join(temporary, "install.log"), install.stdout + install.stderr);
     assert.equal(install.exitCode, 0, install.stdout + install.stderr);
+    assert.match(install.stdout, /Runner health check passed/);
     console.log("Installation completed; checking service account, Docker and Compose.");
     assert.equal(await timezone(), "America/New_York");
     const uid = await checked("id", "--user", "skody-adapter");
     const gid = await checked("id", "--group", "skody-adapter");
     assert.notEqual(uid, "0");
     assert.notEqual(uid, gid, "exercise a primary GID that differs from the UID");
+    assert.deepEqual(JSON.parse(await read(`${deployment}/data/integration-check.json`)), {
+      uid: Number(uid),
+      gid: Number(gid),
+    });
     assert.match(await checked("id", "--name", "--groups", "skody-adapter"), /\bdocker\b/);
     for (const service of ["docker.service", "cron.service"]) {
       assert.equal(await checked("systemctl", "is-enabled", service), "enabled");
@@ -242,7 +264,6 @@ test(
     });
 
     await t.test("real Compose launches non-root and both processes own the same log folder", async () => {
-      await checked("docker", "build", "--tag", "skody-integration-runner:local", "/fixture/runner");
       await setControl({});
       const result = await launch();
       assert.equal(result.exitCode, 0, result.stdout + result.stderr);

@@ -1,11 +1,12 @@
 import { parseArgs } from "node:util";
+import { chalk } from "zx";
 import { checkPlatform, run } from "./host.ts";
 import { prompt } from "./prompt.ts";
 import { setup } from "./setup.ts";
 import { loadTemplates } from "./templates.ts";
 import { runAdapter } from "./launcher.ts";
 
-declare const BUILD_IDENTITY: { revision: string; builtAt: string; commitDate: string } | undefined;
+declare const BUILD_IDENTITY: { revision: string; builtAt: string; commitDate: string; dirty?: boolean } | undefined;
 // Defined only by the executable compiler; a source bundle must not install the host's runtime binary.
 declare const BUILD_STANDALONE: boolean | undefined;
 
@@ -38,14 +39,29 @@ The run command defaults to --mode snapshot, using installed configuration with 
 prompts or package installation. Delta invocations check Skody and skip while deltaEnabled is false.
 The default directory is /opt/skody-adapter.
 
-With --apply, setup verifies an image pull. The default public image needs no registry credentials.
+With --apply, setup verifies the image and runs its health check for configuration, storage, ERP access, and Skody API access.
+The default public image needs no registry credentials.
 It preserves configuration and
 run data, and stops with upgrade instructions if launcher templates are outdated.
-It installs the cron schedule after setup checks succeed; it does not launch an immediate run.
+It installs the cron schedule after setup checks succeed; it does not run a snapshot.
 Existing timing is preserved unless explicitly changed. Both cron entries are enabled;
 the server controls whether delta execution is allowed.
 Mapping is bundled in the image.
+Setup prints a file/status summary after inspection, success, or failure.
 `;
+
+// Keep --version as one JSON record for scripts. All other invocations show the embedded identity first.
+if (!(process.argv.length === 3 && process.argv[2] === "--version")) {
+  const identity = typeof BUILD_IDENTITY === "undefined" ? undefined : BUILD_IDENTITY;
+  const version =
+    identity && /^[a-f0-9]{40}$/.test(identity.revision)
+      ? `sha-${identity.revision.slice(0, 12)}`
+      : (identity?.revision ?? "development (unbundled source)");
+  console.log(
+    `${chalk.bold("Skody adapter setup")}  ${chalk.cyan(version)}${identity?.dirty ? chalk.yellow(" (local changes)") : ""}`
+  );
+  console.log(`Commit date: ${chalk.cyan(identity?.commitDate || "unavailable (source build)")}`);
+}
 
 try {
   if (process.argv[2] === "run") {
@@ -108,7 +124,7 @@ try {
           deltaSchedule: values["delta-schedule"],
           registryUsername: values["registry-username"],
           registryPasswordFile: values["registry-password-file"],
-          apply: values.apply,
+          apply: values.apply === true,
         },
         {
           executable: process.execPath,
@@ -122,7 +138,9 @@ try {
   }
 } catch (error) {
   console.error(
-    `${process.argv[2] === "run" ? "Launcher" : "Setup"} failed: ${error instanceof Error ? error.message : "Unexpected error."}`
+    chalk.red(
+      `${process.argv[2] === "run" ? "Launcher" : "Setup"} failed: ${error instanceof Error ? error.message : "Unexpected error."}`
+    )
   );
   process.exitCode =
     process.argv[2] === "run" && String((error as NodeJS.ErrnoException).code).startsWith("ERR_PARSE_ARGS") ? 2 : 1;

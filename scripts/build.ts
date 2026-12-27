@@ -5,13 +5,35 @@ import { fileURLToPath } from "node:url";
 import { templateNames } from "../src/templates.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const revision = await $({ cwd: root, quiet: true, nothrow: true })`git rev-parse HEAD`;
-const commitDate =
-  revision.exitCode === 0 ? (await $({ cwd: root, quiet: true })`git show -s --format=%cI HEAD`).stdout.trim() : "";
+// Source archives and container builds can carry the same identity without copying .git.
+let revision = process.env.SOURCE_REVISION;
+let commitDate = process.env.GIT_COMMIT_DATE;
+let dirty = process.env.SOURCE_DIRTY;
+if (revision !== undefined || commitDate !== undefined || dirty !== undefined) {
+  if (
+    !revision ||
+    !/^[a-f0-9]{40}$/.test(revision) ||
+    !commitDate ||
+    !/^\d{4}-\d{2}-\d{2}T.+(?:Z|[+-]\d{2}:\d{2})$/.test(commitDate) ||
+    !Number.isFinite(Date.parse(commitDate)) ||
+    (dirty !== undefined && dirty !== "true" && dirty !== "false")
+  )
+    throw new Error(
+      "Supply SOURCE_REVISION as a full Git SHA and GIT_COMMIT_DATE as an ISO timestamp; SOURCE_DIRTY may be true or false."
+    );
+} else {
+  const git = $({ cwd: root, quiet: true, nothrow: true });
+  const head = await git`git rev-parse HEAD`;
+  revision = head.exitCode === 0 ? head.stdout.trim() : "uncommitted";
+  commitDate = head.exitCode === 0 ? (await git`git show -s --format=%cI ${revision}`).stdout.trim() : "";
+  const changes = head.exitCode === 0 ? await git`git status --porcelain --untracked-files=normal -- .` : undefined;
+  dirty = !changes || changes.exitCode !== 0 || changes.stdout.trim() ? "true" : "false";
+}
 const identity = {
-  revision: revision.exitCode === 0 ? revision.stdout.trim() : "uncommitted",
+  revision,
   commitDate,
   builtAt: new Date().toISOString(),
+  dirty: dirty === "true",
 };
 const templates = Object.fromEntries(
   await Promise.all(templateNames.map(async (name) => [name, await fs.readFile(join(root, "templates", name), "utf8")]))

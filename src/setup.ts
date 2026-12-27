@@ -1,6 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { chalk } from "zx";
 import {
   apiKey,
   defaultImage,
@@ -37,6 +38,7 @@ import {
 } from "./registry.ts";
 import { inspectSetup } from "./inspection.ts";
 import { cronPath, inspectCron, installCron } from "./cron.ts";
+import { printSetupSummary, type SetupStatus } from "./summary.ts";
 
 export interface Options {
   config?: string;
@@ -66,8 +68,31 @@ interface Dependencies {
 }
 
 export async function setup(options: Options, dependencies: Dependencies): Promise<void> {
+  const status: SetupStatus = { outcome: "failed", health: "not run", pendingChanges: 0, privateRegistry: false };
+  try {
+    await configureSetup(options, dependencies, status);
+    status.outcome = options.apply ? "complete" : "inspection";
+  } finally {
+    await printSetupSummary({
+      directory: dependencies.directory ?? deploymentDirectory,
+      cronPath: dependencies.cronPath ?? cronPath,
+      templates: dependencies.templates,
+      status,
+      log: dependencies.log,
+    });
+  }
+}
+
+async function configureSetup(options: Options, dependencies: Dependencies, status: SetupStatus): Promise<void> {
   const { run, templates, log, ask } = dependencies;
   const directory = dependencies.directory ?? deploymentDirectory;
+  const phase = (step: number, title: string) => {
+    status.phase = title;
+    log(`\n${chalk.bold.blue(`[${step}/${options.apply ? 7 : 2}] ${title}`)}`);
+  };
+  log(`Mode: ${options.apply ? chalk.yellow("APPLY") : chalk.cyan("INSPECTION")}`);
+  log(`Deployment: ${chalk.cyan(directory)}`);
+  phase(1, "Read and validate configuration");
   if (!(await stat(dependencies.executable)).isFile()) throw new Error("Setup requires a standalone executable.");
   await preflightDirectory(directory);
   // Old setup preserved templates verbatim. Never report success with an obsolete launcher.
@@ -118,6 +143,9 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
       "Different settings are already installed in .env. Edit that file explicitly; setup preserves existing configuration."
     );
   }
+  log(`Runner image: ${chalk.cyan(image)}`);
+  log(`Pull policy: ${chalk.cyan(policy)}`);
+  if (origin) log(`Skody tenant: ${chalk.cyan(origin)}`);
 
   let host: string | undefined;
   let credential: RegistryCredential | undefined;
@@ -125,16 +153,17 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
   let anonymousRegistry = false;
   if (policy === "always") {
     host = registryHost(image);
-    log(`Image registry: ${host}`);
+    log(`Image registry: ${chalk.cyan(host)}`);
     anonymousRegistry =
       host === registryHost(defaultImage) && !options.registryUsername && !options.registryPasswordFile;
+    status.privateRegistry = !anonymousRegistry;
     registryCredentialsNeeded =
       !anonymousRegistry &&
       Boolean(
         options.registryUsername || options.registryPasswordFile || !(await hasRegistryCredential(directory, host))
       );
     if (anonymousRegistry)
-      log("The public runner registry supports anonymous pulls; no registry credentials are needed.");
+      log(`The public runner registry supports ${chalk.cyan("anonymous pulls")}; no registry credentials are needed.`);
     if (registryCredentialsNeeded) {
       const username = options.registryUsername ?? (options.apply ? await ask("Registry username") : undefined);
       const password = options.registryPasswordFile
@@ -148,7 +177,9 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
     throw new Error("Registry credentials are not used with --pull-policy never.");
   }
 
+  phase(2, "Inspect host and plan changes");
   const plan = await inspectHost(run);
+  log(`Host architecture: ${chalk.cyan(plan.architecture)}`);
   if (policy === "always" && plan.architecture !== "amd64")
     throw new Error("The published runner image currently supports x64 (amd64) hosts only.");
   const currentTimezone = await checked(run, ["timedatectl", "show", "--property=Timezone", "--value"]);
@@ -174,31 +205,58 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
     registryCredentialsNeeded,
   });
   changes.push(...cron.changes);
-  if (changeTimezone) changes.push(`Set VM timezone from ${currentTimezone || "unset (UTC)"} to ${timezone}.`);
-  log(`Deployment: ${directory}`);
-  log(`VM timezone: ${currentTimezone || "unset (UTC)"}. Shop timezone: ${timezone ?? "needs adapter configuration"}.`);
-  const scheduleTimezone = timezone ?? "shop timezone pending";
-  log(`Target snapshot schedule: ${cron.snapshotSchedule} (${scheduleTimezone}), running as ${serviceUser}.`);
-  log(`Delta schedule: ${cron.deltaSchedule} (${scheduleTimezone}); each invocation checks Skody's deltaEnabled flag.`);
+  if (changeTimezone)
+    changes.push(`Set VM timezone from ${chalk.cyan(currentTimezone || "unset (UTC)")} to ${chalk.cyan(timezone)}.`);
+  status.pendingChanges = changes.length;
+  log(
+    `VM timezone: ${chalk.cyan(currentTimezone || "unset (UTC)")}. Shop timezone: ${chalk.cyan(timezone ?? "needs adapter configuration")}.`
+  );
+  const scheduleTimezone = timezone ?? "facility timezone pending";
+  log(
+    `Target snapshot schedule: ${chalk.cyan(cron.snapshotSchedule)} (${chalk.cyan(scheduleTimezone)}), running as ${chalk.cyan(serviceUser)}.`
+  );
+  log(
+    `Delta schedule: ${chalk.cyan(cron.deltaSchedule)} (${chalk.cyan(scheduleTimezone)}); each invocation checks Skody's deltaEnabled flag.`
+  );
   if (changes.length) {
-    log("Pending setup changes:");
-    for (const change of changes) log(`- ${change}`);
-  } else log("No local setup changes needed.");
+    log(chalk.bold.yellow("Pending setup changes:"));
+    for (const change of changes) log(`${chalk.yellow("-")} ${change}`);
+  } else log(chalk.green("No local setup changes needed."));
   if (!options.apply) {
-    if (!config) log("Adapter configuration is needed on --apply: supply --config or use the interactive prompts.");
-    if (!key) log("Skody API key is needed on --apply: supply --api-key-file or use the hidden prompt.");
-    if (!origin) log("Tenant URL is needed on --apply: supply --skody-url or use the interactive prompt.");
+    if (!config)
+      log(
+        `Adapter configuration is needed on ${chalk.cyan("--apply")}: supply ${chalk.cyan("--config")} or use the interactive prompts.`
+      );
+    if (!key)
+      log(
+        `Skody API key is needed on ${chalk.cyan("--apply")}: supply ${chalk.cyan("--api-key-file")} or use the hidden prompt.`
+      );
+    if (!origin)
+      log(
+        `Tenant URL is needed on ${chalk.cyan("--apply")}: supply ${chalk.cyan("--skody-url")} or use the interactive prompt.`
+      );
     if (host)
       log(
-        `Image pull${anonymousRegistry ? "" : " and registry authentication"} is checked only on --apply (${image}).`
+        `Image pull${anonymousRegistry ? "" : " and registry authentication"} is checked only on ${chalk.cyan("--apply")} (${chalk.cyan(image)}).`
       );
-    log("Inspection only; no changes made. Rerun with --apply to apply changes.");
+    log(
+      `On ${chalk.cyan("--apply")}, the runner checks configuration, storage, ERP access, and Skody API access before enabling the schedule.`
+    );
+    log(`Inspection only; no changes made. Rerun with ${chalk.cyan("--apply")} to apply changes.`);
     return;
   }
 
   if (!config || !key || !origin) throw new Error("Configuration, API key and tenant URL are required to apply setup.");
+  phase(3, "Install required packages");
+  log(
+    plan.packages.length
+      ? `Packages: ${plan.packages.map((name) => chalk.cyan(name)).join(", ")}`
+      : chalk.green("Required packages are already installed.")
+  );
   await (dependencies.install ?? installPackages)(run, plan);
+  phase(4, "Prepare service account and deployment files");
   const account = await prepareAccount(run, directory);
+  log(`Service account: ${chalk.cyan(serviceUser)} (UID ${chalk.cyan(account.uid)}, GID ${chalk.cyan(account.gid)})`);
   const serviceRun = asServiceUser(run);
   await preflightDirectory(directory);
   await prepareDirectories(directory, account, rootOwner);
@@ -240,6 +298,7 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
   );
   await installFile(join(directory, "secrets/skody-api-key"), `${key}\n`, 0o600, account);
 
+  phase(5, "Verify Docker and the runner image");
   await checked(run, ["systemctl", "enable", "--now", "docker.service"], { inherit: true });
   const dockerOptions = { cwd: directory, env: { DOCKER_CONFIG: join(directory, ".docker") } };
   await checked(serviceRun, ["docker", "--host", "unix:///var/run/docker.sock", "info"], dockerOptions);
@@ -255,6 +314,7 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
   );
 
   if (policy === "always") {
+    log(`Pulling image: ${chalk.cyan(image)} (timeout ${chalk.cyan("300s")})`);
     // Share the launcher lock so setup cannot change its selected image between pull and run.
     await checked(
       serviceRun,
@@ -280,21 +340,54 @@ export async function setup(options: Options, dependencies: Dependencies): Promi
       dockerOptions
     );
   } else {
+    log(`Checking local image: ${chalk.cyan(image)}`);
     const installed = await serviceRun(["docker", "image", "inspect", image], dockerOptions);
     if (installed.code !== 0)
-      log(
-        `The image ${image} is not present locally. Build or load it before the first run; image pulling is disabled.`
-      );
+      throw new Error(`The image ${image} is not present locally. Build or load it, then rerun setup --apply.`);
   }
-  // Enable future runs only after configuration, service access and image checks succeed.
+  phase(6, "Check runner health");
+  log("Checking the runner container: configuration, storage, ERP access, and Skody API access.");
+  status.health = "failed";
+  await checked(
+    serviceRun,
+    [
+      "flock",
+      "--exclusive",
+      "--nonblock",
+      "run.lock",
+      "timeout",
+      "--kill-after=30s",
+      "90s",
+      "docker",
+      "compose",
+      "--env-file",
+      ".env",
+      "--file",
+      "compose.yaml",
+      "run",
+      "--rm",
+      "--no-deps",
+      "--pull",
+      "never",
+      "-T",
+      "adapter",
+      "--check",
+    ],
+    { ...dockerOptions, inherit: true }
+  );
+  status.health = "passed";
+  log(chalk.green("Runner health check passed."));
+  // Enable future runs only after configuration, service access and the live runner check succeed.
+  phase(7, "Apply timezone and enable schedules");
   if (changeTimezone) {
+    log(`Setting VM timezone: ${chalk.cyan(timezone)}`);
     await checked(run, ["timedatectl", "set-timezone", timezone]);
   }
   await installCron(cron, rootOwner);
   await checked(run, ["systemctl", "enable", "--now", "cron.service"], { inherit: true });
-  log("Setup complete. Configuration and credentials are stored in private files.");
-  log(`Run a snapshot explicitly: sudo -u ${serviceUser} ${directory}/run.sh`);
+  log(chalk.green("Setup complete. Configuration and credentials are stored in private files."));
+  log(`Run a snapshot explicitly: ${chalk.cyan(`sudo -u ${serviceUser} ${directory}/run.sh`)}`);
   log(
-    `Schedules enabled in ${cron.path}: snapshot ${cron.snapshotSchedule}; delta ${cron.deltaSchedule} (${timezone}).`
+    `Schedules enabled in ${chalk.cyan(cron.path)}: snapshot ${chalk.cyan(cron.snapshotSchedule)}; delta ${chalk.cyan(cron.deltaSchedule)} (${chalk.cyan(timezone)}).`
   );
 }

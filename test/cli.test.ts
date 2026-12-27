@@ -35,6 +35,8 @@ test("help works away from a checkout without root or configuration", () => {
   assert.match(result.stdout, /every 20 minutes/);
   assert.match(result.stdout, /at :05\/:25\/:45/);
   assert.match(result.stdout, /public image needs no registry credentials/);
+  assert.match(result.stdout, /health check for configuration, storage, ERP access, and Skody API access/);
+  assert.match(result.stdout, /does not run a snapshot/);
   assert.doesNotMatch(result.stdout, /--yes/);
 });
 
@@ -44,6 +46,17 @@ test("version reports Git identity and date without a manual version number", ()
   const identity = JSON.parse(result.stdout);
   assert.ok(identity.revision);
   assert.ok(Number.isFinite(Date.parse(identity.builtAt)));
+  assert.equal(typeof identity.dirty, "boolean");
+  if (identity.revision !== "uncommitted") {
+    assert.match(identity.revision, /^[a-f0-9]{40}$/);
+    assert.ok(Number.isFinite(Date.parse(identity.commitDate)));
+  }
+  const startup = cli(["--help"]);
+  assert.equal(startup.status, 0, startup.stderr);
+  const version = identity.revision === "uncommitted" ? "uncommitted" : `sha-${identity.revision.slice(0, 12)}`;
+  assert.ok(startup.stdout.split("\n")[0].includes(version));
+  assert.ok(startup.stdout.includes(`Commit date: ${identity.commitDate || "unavailable (source build)"}`));
+  assert.equal(startup.stdout.includes("(local changes)"), identity.dirty);
 });
 
 test("run help works without setup, root, or configuration", () => {

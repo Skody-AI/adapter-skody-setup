@@ -149,7 +149,13 @@ test("sets up private files, enables services, and never starts the snapshot", a
     assert.match(cron, /^0 1 \* \* \* skody-adapter .* --mode snapshot$/m);
     assert.match(cron, /^5,25,45 \* \* \* \* skody-adapter .* --mode delta$/m);
     assert.ok(f.commands.some((args) => args.includes("config") && args.includes("--quiet")));
-    assert.ok(!f.commands.some((args) => args.includes("pull") || args.includes("run") || args.includes("crontab")));
+    assert.ok(!f.commands.some((args) => args.includes("pull") || args.includes("crontab")));
+    const check = f.commands.find((args) => args.includes("--check"));
+    assert.ok(check);
+    assert.ok(check.includes("run.lock"));
+    assert.ok(check.includes("90s"));
+    assert.deepEqual(check.slice(-8), ["run", "--rm", "--no-deps", "--pull", "never", "-T", "adapter", "--check"]);
+    assert.ok(f.commands.filter((args) => args.includes("run")).every((args) => args.includes("--check")));
     assert.doesNotMatch(JSON.stringify([f.logs, f.commands]), /secret-api-key|secret-sql-password/);
   } finally {
     await rm(f.root, { recursive: true });
@@ -423,13 +429,14 @@ test("linked deployment directories are rejected before installing anything", as
   }
 });
 
-test("missing adapter image is reported without pulling or failing host setup", async () => {
+test("missing local adapter image stops setup before the check or scheduling", async () => {
   const f = await fixture();
   try {
     const run: Run = (args, options) =>
       args.includes("inspect") ? Promise.resolve({ code: 1, stdout: "" }) : f.dependencies.run(args, options);
-    await setup(f.options, { ...f.dependencies, run });
-    assert.ok(f.logs.some((line) => line.includes("not present locally")));
+    await assert.rejects(setup(f.options, { ...f.dependencies, run }), /not present locally/);
+    assert.ok(!f.commands.some((args) => args.includes("pull") || args.includes("--check")));
+    await assert.rejects(stat(f.dependencies.cronPath), { code: "ENOENT" });
   } finally {
     await rm(f.root, { recursive: true });
   }
@@ -520,6 +527,42 @@ test("a public image pull failure does not enable scheduling or report success",
   }
 });
 
+for (const code of [1, 75, 124]) {
+  test(`runner health check exit ${code} prevents scheduling and setup success`, async () => {
+    const f = await fixture();
+    try {
+      const run: Run = (args, options) => {
+        if (!args.includes("--check")) return f.dependencies.run(args, options);
+        assert.equal(options?.inherit, true);
+        assert.equal(options?.env?.DOCKER_CONFIG, join(f.directory, ".docker"));
+        assert.deepEqual(args.slice(0, 4), ["runuser", "--user", "skody-adapter", "--"]);
+        return Promise.resolve({ code, stdout: "" });
+      };
+      await assert.rejects(setup(f.options, { ...f.dependencies, run }), new RegExp(`exit ${code}`));
+      assert.equal(f.state.timezone, "UTC");
+      await assert.rejects(stat(f.dependencies.cronPath), { code: "ENOENT" });
+      assert.ok(!f.logs.some((line) => /Setup complete|health check passed/.test(line)));
+      assert.ok(!f.commands.some((args) => args.join(" ") === "systemctl enable --now cron.service"));
+    } finally {
+      await rm(f.root, { recursive: true });
+    }
+  });
+}
+
+test("a failed health check preserves the existing schedule on rerun", async () => {
+  const f = await fixture();
+  try {
+    await setup(f.options, f.dependencies);
+    const before = await readFile(f.dependencies.cronPath, "utf8");
+    const run: Run = (args, options) =>
+      args.includes("--check") ? Promise.resolve({ code: 1, stdout: "" }) : f.dependencies.run(args, options);
+    await assert.rejects(setup({ apply: true, snapshotSchedule: "*/5 * * * *" }, { ...f.dependencies, run }), /exit 1/);
+    assert.equal(await readFile(f.dependencies.cronPath, "utf8"), before);
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
 test("private ACR setup passes the password through stdin, secures Docker config, and pulls before success", async () => {
   const f = await fixture();
   try {
@@ -550,7 +593,11 @@ test("private ACR setup passes the password through stdin, secures Docker config
     assert.match(env, /ADAPTER_IMAGE=private.azurecr.us\/canonical\/runner:stable/);
     assert.doesNotMatch(env, /secret-registry-password/);
     assert.deepEqual(await readdir(join(f.directory, "secrets")), ["skody-api-key"]);
-    assert.ok(!f.commands.some((args) => args.includes("run") || args.includes("crontab")));
+    const check = f.commands.findIndex((args) => args.includes("--check"));
+    assert.ok(check > pull);
+    assert.ok(f.commands.findIndex((args) => args.join(" ") === "systemctl enable --now cron.service") > check);
+    assert.ok(f.commands.filter((args) => args.includes("run")).every((args) => args.includes("--check")));
+    assert.ok(!f.commands.some((args) => args.includes("crontab")));
   } finally {
     await rm(f.root, { recursive: true });
   }

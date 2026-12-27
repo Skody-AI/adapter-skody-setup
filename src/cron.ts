@@ -1,5 +1,6 @@
 import { lstat, mkdtemp, rename, rm, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { chalk } from "zx";
 import { serviceUser } from "./account.ts";
 import { installFile, readExisting, type FileOwner } from "./files.ts";
 
@@ -132,11 +133,15 @@ export async function inspectCron(options: {
   const deltaSchedule = validateSchedule(options.deltaSchedule ?? delta?.schedule ?? defaultDeltaSchedule);
 
   const changes: string[] = [];
-  if (!snapshot) changes.push(`Install cron schedule ${snapshotSchedule} for snapshots in ${path} (VM timezone).`);
+  if (!snapshot)
+    changes.push(
+      `Install cron schedule ${chalk.cyan(snapshotSchedule)} for snapshots in ${chalk.cyan(path)} (VM timezone).`
+    );
   else {
     if (snapshotSchedule !== snapshot.schedule)
-      changes.push(`Change cron schedule to ${snapshotSchedule} for snapshots (VM timezone).`);
-    if (snapshot.user !== serviceUser) changes.push(`Run the cron job as ${serviceUser}, replacing ${snapshot.user}.`);
+      changes.push(`Change cron schedule to ${chalk.cyan(snapshotSchedule)} for snapshots (VM timezone).`);
+    if (snapshot.user !== serviceUser)
+      changes.push(`Run the cron job as ${chalk.cyan(serviceUser)}, replacing ${chalk.cyan(snapshot.user)}.`);
     if (snapshot.invocation === snapshot.base) changes.push("Make the snapshot cron mode explicit.");
   }
 
@@ -147,19 +152,23 @@ export async function inspectCron(options: {
 
   const deltaLine = `${deltaSchedule} ${serviceUser} ${delta?.base ?? command} --mode delta`;
   if (!delta) {
-    changes.push(`Install delta cron schedule ${deltaSchedule}; the runner checks Skody's deltaEnabled flag.`);
+    changes.push(
+      `Install delta cron schedule ${chalk.cyan(deltaSchedule)}; the runner checks Skody's deltaEnabled flag.`
+    );
     lines.push("# Delta execution is controlled by Skody's deltaEnabled flag.", deltaLine);
   } else if (delta.disabled || deltaSchedule !== delta.schedule || delta.user !== serviceUser) {
-    changes.push(`${delta.disabled ? "Enable" : "Update"} delta cron schedule ${deltaSchedule} (VM timezone).`);
+    changes.push(
+      `${delta.disabled ? "Enable" : "Update"} delta cron schedule ${chalk.cyan(deltaSchedule)} (VM timezone).`
+    );
     lines[delta.index] = deltaLine;
   }
   const contents = `${lines.join("\n").trimEnd()}\n`;
   if (current !== undefined) {
     const info = await lstat(path);
     if (info.uid !== owner.uid || info.gid !== owner.gid || (info.mode & 0o7777) !== 0o644) {
-      changes.push(`Repair ownership or permissions: ${path}.`);
+      changes.push(`Repair ownership or permissions: ${chalk.cyan(path)}.`);
     }
-    if (current !== contents && !changes.length) changes.push(`Normalize line endings in ${path}.`);
+    if (current !== contents && !changes.length) changes.push(`Normalize line endings in ${chalk.cyan(path)}.`);
   }
   return { path, contents, snapshotSchedule, deltaSchedule, changes };
 }
