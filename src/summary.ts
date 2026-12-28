@@ -8,7 +8,10 @@ import type { Templates } from "./templates.ts";
 
 export interface SetupStatus {
   outcome: "inspection" | "complete" | "failed";
-  health: "not run" | "passed" | "failed";
+  health: "not run" | "skipped" | "passed" | "failed";
+  healthReason?: string;
+  connectivity?: "passed" | "failed";
+  connectivityForced?: boolean;
   pendingChanges: number;
   privateRegistry: boolean;
   phase?: string;
@@ -69,9 +72,10 @@ export async function printSetupSummary(options: {
   ].map((entry) => ({ ...entry, path: join(directory, entry.path) }));
   entries.push({ path: cronPath, mode: 0o644, purpose: "Active snapshot and delta schedules" });
 
-  const healthWarning = status.outcome === "complete" && status.health === "failed";
-  const outcome = healthWarning ? "COMPLETE WITH WARNINGS" : status.outcome.toUpperCase();
-  const color = healthWarning
+  const healthWarning = status.outcome !== "failed" && status.health === "failed";
+  const warning = healthWarning || (status.outcome !== "failed" && status.connectivityForced);
+  const outcome = status.outcome.toUpperCase() + (warning ? " WITH WARNINGS" : "");
+  const color = warning
     ? chalk.yellow
     : status.outcome === "failed"
       ? chalk.red
@@ -82,7 +86,11 @@ export async function printSetupSummary(options: {
   log(chalk.bold(`Setup summary: ${color(outcome)}`));
   if (status.outcome === "failed" && status.phase) log(`Stopped during: ${chalk.red(status.phase)}`);
   if (status.outcome === "inspection")
-    log(`${chalk.yellow(status.pendingChanges)} pending setup changes; inspection made no changes.`);
+    log(`${chalk.yellow(status.pendingChanges)} pending setup changes; no setup changes applied.`);
+  if (status.connectivity)
+    log(
+      `Connectivity preflight: ${status.connectivity === "passed" ? chalk.green("PASSED") : chalk.red("FAILED")}${status.connectivityForced ? chalk.yellow(" (continued with --force)") : ""}`
+    );
   log(chalk.dim("File status describes local files; ERP and Skody connectivity are checked separately."));
   const width = Math.max(...entries.map((entry) => entry.path.length));
   const unavailable = new Map<string, string>();
@@ -141,15 +149,18 @@ export async function printSetupSummary(options: {
   }
   const healthColor = status.health === "passed" ? chalk.green : status.health === "failed" ? chalk.red : chalk.yellow;
   log(`Runner health check: ${healthColor(status.health.toUpperCase())}`);
-  if (healthWarning)
+  if (status.healthReason) log(chalk.yellow(status.healthReason));
+  if (healthWarning && status.outcome === "complete")
     log(
       chalk.yellow(
         "Installation is complete and schedules are enabled. Review the health-check output, correct configuration or restore access, then rerun setup to check again."
       )
     );
-  if (status.health === "not run")
+  if (status.health === "not run" || status.health === "skipped")
     log(
       `Run setup with ${chalk.cyan(applyCommand)} after correcting any reported issues to check ERP and Skody access.`
     );
-  log(`To change configuration, edit the indicated files, then rerun setup ${chalk.cyan(applyCommand)}.`);
+  log(
+    `To change configuration, edit the indicated files. Recheck with ${chalk.cyan(`--instance ${options.instance}`)}; apply pending setup changes with ${chalk.cyan(applyCommand)}.`
+  );
 }

@@ -6,10 +6,14 @@ import { setup } from "./setup.ts";
 import { loadTemplates } from "./templates.ts";
 import { runAdapter } from "./launcher.ts";
 import { selectInstance } from "./instances.ts";
+import { probeCommand, runConnectivityProbe } from "./connectivity-worker.ts";
 
 declare const BUILD_IDENTITY: { revision: string; builtAt: string; commitDate: string; dirty?: boolean } | undefined;
 // Defined only by the executable compiler; a source bundle must not install the host's runtime binary.
 declare const BUILD_STANDALONE: boolean | undefined;
+
+// Private child-process protocol, before banners, root checks, or setup side effects.
+if (process.argv[2] === probeCommand) await runConnectivityProbe(process.argv[3]);
 
 // zx's Chalk version predates NO_COLOR support; honor the same opt-out as the runner.
 if (process.env.NO_COLOR !== undefined) chalk.level = 0;
@@ -19,13 +23,17 @@ const help = `Skody adapter setup — Ubuntu Server 24.04 LTS
 Usage: sudo ./adapter-skody-setup [options]
        sudo -u skody-adapter-NAME /opt/skody-adapter/instances/NAME/run.sh [--mode snapshot|delta]
 
-By default, select a named instance and inspect it without making changes.
+By default, select a named instance, inspect its setup, and check its installed runner's health.
+Inspection applies no setup changes and never pulls an image. Missing prerequisites are reported as skipped.
+Both modes always check Azure registry and GitHub release connectivity, then configured ERP/API endpoints before changing the host.
+Failed connectivity exits early unless --force is supplied. These DNS/TCP/TLS checks do not validate credentials.
 Interactive setup offers existing instances or Add new instance. Unattended setup requires --instance.
 Rerun with --apply to install missing packages, enable Docker/cron at boot, and create the service account
 and deployment files. Existing configuration
 is reused; --apply prompts for missing settings and secrets.
 
-  --apply               Apply setup changes; omitted means inspection only
+  --apply               Apply setup changes; omitted means inspection and installed health check
+  --force               Continue despite failed connectivity checks (other validation still applies)
   --instance <name>      Select a named installation (1–18 lowercase letters/digits/hyphens)
   --config <path>        Import an existing adapter.config.json instead of prompting
   --api-key-file <path>  Read the integration key from a file instead of prompting
@@ -116,6 +124,7 @@ try {
         "registry-username": { type: "string" },
         "registry-password-file": { type: "string" },
         apply: { type: "boolean", default: false },
+        force: { type: "boolean", default: false },
         help: { type: "boolean" },
         version: { type: "boolean" },
       },
@@ -150,6 +159,7 @@ try {
           registryUsername: values["registry-username"],
           registryPasswordFile: values["registry-password-file"],
           apply: values.apply === true,
+          force: values.force === true,
         },
         {
           executable: process.execPath,

@@ -39,7 +39,8 @@ import {
 import { inspectSetup } from "./inspection.ts";
 import { inspectCron, installCron } from "./cron.ts";
 import { printSetupSummary, type SetupStatus } from "./summary.ts";
-import { runnerColorArgs } from "./console-color.ts";
+import { checkInstalledRunner, inspectionHealthPrerequisite } from "./health.ts";
+import { checkConnectivity, probeEndpoint, readAptEndpoints, urlEndpoint, type Endpoint } from "./connectivity.ts";
 
 export interface Options {
   instance: string;
@@ -54,6 +55,7 @@ export interface Options {
   snapshotSchedule?: string;
   deltaSchedule?: string;
   apply: boolean;
+  force?: boolean;
 }
 
 interface Dependencies {
@@ -67,6 +69,8 @@ interface Dependencies {
   rootOwner?: FileOwner;
   cronPath?: string;
   install?: typeof installPackages;
+  probe?: typeof probeEndpoint;
+  aptEndpoints?: typeof readAptEndpoints;
 }
 
 export async function setup(options: Options, dependencies: Dependencies): Promise<void> {
@@ -99,12 +103,12 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
   const directory = dependencies.directory!;
   const phase = (step: number, title: string) => {
     status.phase = title;
-    log(`\n${chalk.bold.blue(`[${step}/${options.apply ? 7 : 2}] ${title}`)}`);
+    log(`\n${chalk.bold.blue(`[${step}/${options.apply ? 9 : 5}] ${title}`)}`);
   };
   log(`Mode: ${options.apply ? chalk.yellow("APPLY") : chalk.cyan("INSPECTION")}`);
   log(`Instance: ${chalk.cyan(name)}`);
   log(`Deployment: ${chalk.cyan(directory)}`);
-  phase(1, "Read and validate configuration");
+  phase(1, "Check download connectivity");
   if (!(await stat(dependencies.executable)).isFile()) throw new Error("Setup requires a standalone executable.");
   await preflightDirectory(directory);
   // Old setup preserved templates verbatim. Never report success with an obsolete launcher.
@@ -120,7 +124,35 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
   const existingKey = await readExisting(join(directory, "secrets/skody-api-key"));
   const existingEnv = await readExisting(join(directory, ".env"));
   const env = existingEnv === undefined ? undefined : readEnv(existingEnv);
+  const policy = pullPolicy(options.pullPolicy ?? env?.RUNNER_PULL_POLICY ?? "always");
+  const suggestedImage = policy === "never" ? "skody-canonical-runner:local" : defaultImage;
+  const image = imageName(options.image ?? env?.ADAPTER_IMAGE ?? suggestedImage);
+  const plan = await inspectHost(run);
+  const preflight = async (endpoints: Endpoint[]) => {
+    const ok = await checkConnectivity(endpoints, log, dependencies.probe);
+    if (endpoints.length) status.connectivity = ok && status.connectivity !== "failed" ? "passed" : "failed";
+    if (!ok) {
+      if (!options.force)
+        throw new Error(
+          "Connectivity check failed; no setup changes applied. Fix the reported endpoints and retry, or use --force to continue despite connectivity failures."
+        );
+      status.connectivityForced = true;
+      log(chalk.yellow("Continuing despite connectivity failures because --force was supplied."));
+    }
+  };
+  // Always verify distribution access, even when this run uses cached/local images and installed packages.
+  const downloads: Endpoint[] = [
+    urlEndpoint("Runner registry", `https://${registryHost(defaultImage)}`),
+    urlEndpoint("GitHub releases", "https://github.com"),
+    urlEndpoint("GitHub release assets", "https://release-assets.githubusercontent.com"),
+  ];
+  if (policy === "always") downloads.push(urlEndpoint("Runner registry", `https://${registryHost(image)}`));
+  if (plan.packages.length) {
+    downloads.push(...(await (dependencies.aptEndpoints ?? readAptEndpoints)(undefined, plan.dockerRepository)));
+  }
+  await preflight(downloads);
 
+  phase(2, "Read and validate configuration");
   // Validate all supplied data before installing packages or writing deployment files.
   let config;
   if (options.config) config = parseConfig(await readFile(options.config, "utf8"));
@@ -142,9 +174,6 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
     env?.SKODY_URL ??
     (options.apply ? await ask("Skody tenant base URL (with https://)") : undefined);
   const origin = originInput === undefined ? undefined : tenantOrigin(originInput);
-  const policy = pullPolicy(options.pullPolicy ?? env?.RUNNER_PULL_POLICY ?? "always");
-  const suggestedImage = policy === "never" ? "skody-canonical-runner:local" : defaultImage;
-  const image = imageName(options.image ?? env?.ADAPTER_IMAGE ?? suggestedImage);
   if (
     env &&
     (tenantOrigin(env.SKODY_URL) !== origin ||
@@ -158,6 +187,15 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
   log(`Runner image: ${chalk.cyan(image)}`);
   log(`Pull policy: ${chalk.cyan(policy)}`);
   if (origin) log(`Skody tenant: ${chalk.cyan(origin)}`);
+
+  phase(3, "Check tenant and ERP connectivity");
+  const endpoints: Endpoint[] = [];
+  if (origin) endpoints.push(urlEndpoint("Skody API", origin));
+  else log(chalk.yellow("Skody API connectivity not checked: tenant URL is not configured yet."));
+  if (config)
+    endpoints.push({ label: "ERP", host: config.ERP_CONNECTION.server, port: config.ERP_CONNECTION.port, tls: false });
+  else log(chalk.yellow("ERP connectivity not checked: adapter configuration is not available yet."));
+  await preflight(endpoints);
 
   let host: string | undefined;
   let credential: RegistryCredential | undefined;
@@ -189,8 +227,7 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
     throw new Error("Registry credentials are not used with --pull-policy never.");
   }
 
-  phase(2, "Inspect host and plan changes");
-  const plan = await inspectHost(run);
+  phase(4, "Inspect host and plan changes");
   log(`Host architecture: ${chalk.cyan(plan.architecture)}`);
   if (policy === "always" && plan.architecture !== "amd64")
     throw new Error("The published runner image currently supports x64 (amd64) hosts only.");
@@ -258,19 +295,27 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
     log(
       `On ${chalk.cyan("--apply")}, setup installs and enables schedules, then checks configuration, storage, ERP access, and Skody API access. A failed final health check is a warning.`
     );
-    log(`Inspection only; no changes made. Rerun with ${chalk.cyan("--apply")} to apply changes.`);
+    log(`Inspection only; no setup changes applied. Rerun with ${chalk.cyan("--apply")} to apply changes.`);
+    phase(5, "Check installed runner health");
+    const health = { directory, serviceUser, projectName, run, log, status };
+    const reason = await inspectionHealthPrerequisite(health, env);
+    if (reason) {
+      status.health = "skipped";
+      status.healthReason = reason;
+      log(chalk.yellow(`Runner health check skipped: ${reason}`));
+    } else await checkInstalledRunner(health);
     return;
   }
 
   if (!config || !key || !origin) throw new Error("Configuration, API key and tenant URL are required to apply setup.");
-  phase(3, "Install required packages");
+  phase(5, "Install required packages");
   log(
     plan.packages.length
       ? `Packages: ${plan.packages.map((name) => chalk.cyan(name)).join(", ")}`
       : chalk.green("Required packages are already installed.")
   );
   await (dependencies.install ?? installPackages)(run, plan);
-  phase(4, "Prepare service account and deployment files");
+  phase(6, "Prepare service account and deployment files");
   const account = await prepareAccount(run, directory, serviceUser);
   log(`Service account: ${chalk.cyan(serviceUser)} (UID ${chalk.cyan(account.uid)}, GID ${chalk.cyan(account.gid)})`);
   const serviceRun = asServiceUser(run, serviceUser);
@@ -312,7 +357,7 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
   );
   await installFile(join(directory, "secrets/skody-api-key"), `${key}\n`, 0o600, account);
 
-  phase(5, "Verify Docker and the runner image");
+  phase(7, "Verify Docker and the runner image");
   await checked(run, ["systemctl", "enable", "--now", "docker.service"], { inherit: true });
   const dockerOptions = {
     cwd: directory,
@@ -370,7 +415,7 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
     if (installed.code !== 0)
       throw new Error(`The image ${image} is not present locally. Build or load it, then rerun setup --apply.`);
   }
-  phase(6, "Enable instance schedules");
+  phase(8, "Enable instance schedules");
   await installCron(cron, rootOwner);
   await checked(run, ["systemctl", "enable", "--now", "cron.service"], { inherit: true });
   log(chalk.green("Setup complete. Configuration and credentials are stored in private files."));
@@ -380,44 +425,6 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
   );
 
   // External availability must not leave a complete local installation unfinished.
-  phase(7, "Check runner health");
-  log("Checking the runner container: configuration, storage, ERP access, and Skody API access.");
-  status.health = "failed";
-  let result;
-  try {
-    result = await serviceRun(
-      [
-        "timeout",
-        "--kill-after=30s",
-        "90s",
-        "docker",
-        "compose",
-        "--project-name",
-        projectName,
-        "--env-file",
-        ".env",
-        "--file",
-        "compose.yaml",
-        "run",
-        "--rm",
-        "--no-deps",
-        "--pull",
-        "never",
-        "-T",
-        ...runnerColorArgs(),
-        "adapter",
-        "--check",
-      ],
-      { ...dockerOptions, inherit: true }
-    );
-  } catch {
-    log(chalk.yellow("Runner health check could not run. Check Docker access and retry."));
-    return;
-  }
-  if (result.code !== 0) {
-    log(`${chalk.yellow("Runner health check failed")} (exit ${chalk.cyan(result.code)}).`);
-    return;
-  }
-  status.health = "passed";
-  log(chalk.green("Runner health check passed."));
+  phase(9, "Check runner health");
+  await checkInstalledRunner({ directory, serviceUser, projectName, run, log, status });
 }

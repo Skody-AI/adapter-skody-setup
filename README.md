@@ -42,8 +42,30 @@ and integration API key ready. The VM needs network access to the ERP, Skody, an
    sudo ./adapter-skody-setup-linux-x64 --instance tenant-a --apply
    ```
 
+Both modes always check DNS and TCP/TLS access to the public Azure runner registry
+(`skodypublicacr.azurecr.us`), GitHub releases (`github.com`), and release downloads
+(`release-assets.githubusercontent.com`). They also check any configured pull registry
+and required package repositories, then the configured Skody API and ERP host/port. Failed
+connectivity exits with code 1 before package installation, file creation, or service
+changes. The report identifies the endpoint and whether DNS, TCP, or TLS failed.
+Each endpoint has a 10-second deadline; checks run concurrently and print results
+as they finish. A timed-out probe is terminated and reaped, including stalled DNS lookups.
+Use `--force` to continue despite reported connectivity failures, for example:
+
+```sh
+sudo ./adapter-skody-setup-linux-x64 --instance tenant-a --apply --force
+```
+
+`--force` does not bypass configuration validation or the final health check.
+These probes send no credentials: SQL authentication/TLS, API authentication, and
+the full registry image download are verified later. Azure and GitHub checks still run
+with `--pull-policy never` and when all packages are installed. Installed packages need
+no APT repository check. Unconfigured ERP/API endpoints are reported as not checked during fresh inspection.
+
 Setup prompts for missing settings, installs Docker/Compose and cron, and enables
-the instance's schedules. The final step checks ERP and Skody access. Look for
+the instance's schedules. Choose **SQL Server login** for a database username/password,
+or **Windows authentication** for domain credentials. SQL logins do not need a domain.
+The final step checks ERP and Skody access. Look for
 **Setup complete** and **Runner health check passed**. A failed final check reports
 **COMPLETE WITH WARNINGS** and exits successfully; the installation and schedules
 remain in place. Setup does not launch a snapshot directly; scheduled runs can
@@ -102,23 +124,38 @@ sudo ./adapter-skody-setup-linux-x64 --instance tenant-a --apply \
 
 Use [the configuration example](templates/adapter.config.example.json) as a reference.
 Each config contains one `ERP_CONNECTION` and its facility's `IANA_TIMEZONE`.
+For SQL Server authentication, use this `ERP_CONNECTION.auth` object:
+
+```json
+{ "type": "sql-credentials", "username": "skody-reader", "password": "REPLACE_WITH_SQL_PASSWORD" }
+```
+
+Windows authentication uses `"type": "windows-credentials"` and a `domain` alongside
+the username and password. Leaving the Windows domain blank does not select SQL authentication.
 Keep input files private. Setup preserves existing configuration and credentials;
 to change them, edit the indicated instance files and rerun setup with its name.
 Passing conflicting replacement settings stops setup instead of overwriting them.
 
-Inspection reads private files as root and reports pending changes. Only `--apply`
-installs packages, enables Docker/cron, creates the account and files, verifies the
-image, and installs the instance's schedules. It then runs the final health check,
+Inspection reads private files as root, reports pending changes, and checks the installed
+runner's configuration, storage, ERP access and Skody API access using its local image.
+It starts a temporary health-check container and creates/removes a storage probe;
+it does not change configuration, schedules or run artifacts, or pull an image.
+If an installation prerequisite is missing, it skips the check and explains why.
+Run `sudo ./adapter-skody-setup --instance tenant-a` to recheck an installation.
+Only `--apply` installs packages, enables Docker/cron, creates the account and files,
+pulls an image when configured, and installs the instance's schedules. It then runs the final health check,
 which validates configuration, storage, ERP access and Skody access without
 extracting or publishing a snapshot. A failed or timed-out check is a warning,
 with exit code 0; local installation failures still exit nonzero. Scheduled runs
 remain enabled and can retry when external services recover. Correct any reported
-configuration or access problems and rerun setup to check again.
+configuration or access problems and rerun setup without `--apply` to check again.
+SQL connection failures include the driver's error code and message, including nested
+TLS/network causes; the configured password is redacted.
 
 Every invocation prints the Git SHA and commit date (except quiet scheduled checks).
 Numbered phases and a colored summary show all managed files, permission problems,
 and the health-check result. Secrets are not printed. Fix the reported files and
-rerun `--instance tenant-a --apply`; setup does not guess ERP credentials or repair
+recheck with `--instance tenant-a`; use `--apply` for setup repairs. Setup does not guess ERP credentials or repair
 customer connection settings automatically.
 
 ## Scheduling and manual runs
@@ -146,7 +183,12 @@ schedules in the facility's timezone, and tracks confirmed snapshots and delta m
 in persistent data. It uses its current clock after image pulling, and rechecks the
 window after reading the API. Failed refreshes retry within the window, then wait for
 the next window; missing-baseline bootstrap attempts can retry at any hour. A snapshot
-already running at 03:00 can finish. Full snapshots published by another integration
+already running at 03:00 can finish. Scheduled snapshot attempts wait at least 20
+minutes between starts, including after failures. The runner persists the attempt
+timestamp in `data/.schedule-snapshot.json`, so this delay survives container restarts
+and host reboots. During the delay, ticks return idle without API requests, execution
+logs, or delta attempts; the launcher removes their temporary run directories.
+Full snapshots published by another integration
 count toward the same 24-hour freshness rule; deltas do not. Confirmed timestamps are
 cached locally until they reach 24 hours old. When both modes are due,
 the image runs only the snapshot. A failed snapshot does not fall through to delta,
@@ -161,7 +203,7 @@ snapshot schedules still respect freshness; delta attempts run once per boot. A 
 image skips that invocation and reevaluates on the next tick.
 Different instances have independent locks.
 Health checks run independently of the execution lock and can overlap snapshots.
-Manual commands bypass scheduling and freshness checks.
+Manual commands bypass scheduling, freshness checks, and the retry delay.
 
 Run a snapshot manually with the instance's wrapper:
 

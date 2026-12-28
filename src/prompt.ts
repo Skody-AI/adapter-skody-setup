@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline";
 import { Writable } from "node:stream";
-import { timezoneName } from "./config.ts";
+import { timezoneName, type AdapterConfig } from "./config.ts";
 
 export type Prompt = (label: string, fallback?: string, secret?: boolean) => Promise<string>;
 
@@ -66,6 +66,30 @@ export async function promptTimezone(ask: Prompt): Promise<string> {
   }
 }
 
+async function promptSqlAuthentication(ask: Prompt): Promise<AdapterConfig["ERP_CONNECTION"]["auth"]> {
+  const menu = [
+    "SQL Server authentication",
+    "  1. SQL Server login (username and password)",
+    "  2. Windows authentication (domain, username and password)",
+    "Choose 1 or 2",
+  ].join("\n");
+  let retry = "";
+  for (;;) {
+    const answer = (await ask(retry + menu)).trim();
+    if (answer !== "1" && answer !== "2") {
+      retry = "Invalid authentication selection.\n";
+      continue;
+    }
+    return {
+      ...(answer === "2"
+        ? { type: "windows-credentials", domain: await ask("Windows domain (empty for no domain)", "") }
+        : { type: "sql-credentials" }),
+      username: await ask(answer === "2" ? "SQL Windows username" : "SQL login username"),
+      password: await ask("SQL password (hidden)", undefined, true),
+    };
+  }
+}
+
 export async function promptConfig(ask: Prompt): Promise<unknown> {
   return {
     version: 1,
@@ -75,12 +99,7 @@ export async function promptConfig(ask: Prompt): Promise<unknown> {
       server: await ask("SQL Server hostname"),
       port: Number(await ask("SQL Server port", "1433")),
       database: await ask("SQL database"),
-      auth: {
-        type: "windows-credentials",
-        domain: await ask("Windows domain (empty for no domain)", ""),
-        username: await ask("SQL Windows username"),
-        password: await ask("SQL password (hidden)", undefined, true),
-      },
+      auth: await promptSqlAuthentication(ask),
       encrypt: true,
     },
   };

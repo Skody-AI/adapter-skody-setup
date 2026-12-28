@@ -20,6 +20,20 @@ test("import retains VPN and customer extension fields", () => {
   assert.deepEqual(parseConfig(JSON.stringify(input)), input);
 });
 
+test("SQL login configurations do not require a Windows domain", () => {
+  const input = structuredClone(example);
+  input.ERP_CONNECTION.auth = { type: "sql-credentials", username: "sql-reader", password: "sql-secret" };
+  assert.deepEqual(parseConfig(JSON.stringify(input)), input);
+  for (const field of ["username", "password"]) {
+    const invalid = structuredClone(input);
+    invalid.ERP_CONNECTION.auth[field] = "";
+    assert.throws(
+      () => validateConfig(invalid),
+      (error: Error) => !error.message.includes("sql-secret")
+    );
+  }
+});
+
 test("rejects malformed runner settings without printing the supplied secret", () => {
   assert.throws(
     () => parseConfig('{"password":"do-not-log"'),
@@ -80,8 +94,8 @@ test("pull policy requires an explicit registry for remote images", () => {
     assert.throws(() => registryHost(image));
 });
 
-test("interactive SQL configuration hides the password and keeps TLS verification enabled", async () => {
-  const answers = ["invalid-zone", "2", "sql.local", "1433", "Production", "CUSTOMER", "reader", "secret-value"];
+test("interactive Windows authentication hides the password and keeps TLS verification enabled", async () => {
+  const answers = ["invalid-zone", "2", "sql.local", "1433", "Production", "2", "CUSTOMER", "reader", "secret-value"];
   const hidden: string[] = [];
   const prompts: string[] = [];
   const config = validateConfig(
@@ -102,4 +116,37 @@ test("interactive SQL configuration hides the password and keeps TLS verificatio
   assert.equal(config.ERP_CONNECTION.encrypt, true);
   assert.equal(config.ERP_CONNECTION.trustServerCertificate, undefined);
   assert.equal(config.ERP_CONNECTION.auth.password, "secret-value");
+  assert.equal(config.ERP_CONNECTION.auth.type, "windows-credentials");
+});
+
+test("interactive SQL authentication retries invalid choices and never asks for a domain", async () => {
+  const answers = ["2", "sql.local", "1433", "Production", "", "wrong", "1", "sql-reader", "sql-secret"];
+  const prompts: string[] = [];
+  const hidden: string[] = [];
+  const config = validateConfig(
+    await promptConfig(async (label, _fallback, secret) => {
+      prompts.push(label);
+      if (secret) hidden.push(label);
+      assert.ok(answers.length, "unexpected prompt");
+      return answers.shift()!;
+    })
+  );
+  assert.equal(answers.length, 0);
+  assert.equal(prompts.filter((label) => label.includes("Invalid authentication selection")).length, 2);
+  assert.equal(
+    prompts.some((label) => label.startsWith("Windows domain")),
+    false
+  );
+  assert.equal(
+    prompts.some((label) => label === "SQL Windows username"),
+    false
+  );
+  assert.deepEqual(config.ERP_CONNECTION.auth, {
+    type: "sql-credentials",
+    username: "sql-reader",
+    password: "sql-secret",
+  });
+  assert.deepEqual(hidden, ["SQL password (hidden)"]);
+  assert.equal(config.ERP_CONNECTION.encrypt, true);
+  assert.equal(config.ERP_CONNECTION.trustServerCertificate, undefined);
 });

@@ -15,6 +15,58 @@ const deployment = "/opt/skody-adapter/instances/main";
 const westDeployment = "/opt/skody-adapter/instances/west";
 
 test(
+  "standalone DNS probes exit at their deadline without leaving resolver work alive",
+  { timeout: 60_000 },
+  async (t) => {
+    const name = `skody-setup-dns-${randomUUID()}`;
+    const temporary = join(root, ".agent/temp/integration", name);
+    await mkdir(temporary, { recursive: true });
+    const script = join(temporary, "dns-deadline.mjs");
+    await build({
+      entryPoints: [join(root, "test/integration/dns-deadline.ts")],
+      outfile: script,
+      platform: "node",
+      target: "node22",
+      format: "esm",
+      bundle: true,
+      banner: {
+        js: 'import { createRequire as __dnsFixtureRequire } from "node:module"; const require = __dnsFixtureRequire(import.meta.url);',
+      },
+    });
+    const docker = (...args: string[]) =>
+      $({ quiet: true, nothrow: true })`docker --host unix:///var/run/docker.sock ${args}`;
+    t.after(() => docker("rm", "--force", name));
+    const created = await docker(
+      "create",
+      "--name",
+      name,
+      "--network",
+      "none",
+      "--dns",
+      "127.0.0.1",
+      "--dns-option",
+      "timeout:15",
+      "--dns-option",
+      "attempts:2",
+      "--entrypoint",
+      "node",
+      "node:22-bookworm-slim",
+      "/fixture/dns-deadline.mjs"
+    );
+    assert.equal(created.exitCode, 0, created.stderr);
+    await copyFile(
+      resolve(process.env.SETUP_TEST_EXE ?? join(root, `dist/adapter-skody-setup-linux-${process.arch}`)),
+      join(temporary, "setup")
+    );
+    const copied = await docker("cp", temporary, `${name}:/fixture`);
+    assert.equal(copied.exitCode, 0, copied.stderr);
+    const result = await docker("start", "--attach", name);
+    await writeFile(join(temporary, "result.log"), result.stdout + result.stderr);
+    assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+  }
+);
+
+test(
   "fresh Ubuntu installs Docker and runs snapshots under the service account",
   { timeout: 20 * 60_000 },
   async (t) => {
@@ -64,6 +116,9 @@ test(
     const inside = (...args: string[]) => {
       const setupIndex = args.indexOf("/fixture/setup");
       if (setupIndex >= 0 && !args.includes("--instance")) args.splice(setupIndex + 1, 0, "--instance", "main");
+      // Most tests use deliberately unroutable ERP/API fixtures. Dedicated preflight tests below omit --force.
+      if (setupIndex >= 0 && !args.includes("--help") && !args.includes("--version") && !args.includes("--force"))
+        args.push("--force");
       if (args.includes(deployment + "/adapter-skody-setup") && args.includes("run") && !args.includes("--instance"))
         args.push("--instance", "main");
       return docker("exec", name, ...args);
@@ -75,7 +130,17 @@ test(
     };
     const interactive = (label: string, args: string[], answers: Array<{ prompt: string; input: string }>) =>
       terminal({
-        command: ["docker", "--host", "unix:///var/run/docker.sock", "exec", "-it", name, "/fixture/setup", ...args],
+        command: [
+          "docker",
+          "--host",
+          "unix:///var/run/docker.sock",
+          "exec",
+          "-it",
+          name,
+          "/fixture/setup",
+          "--force",
+          ...args,
+        ],
         answers,
         log: join(temporary, `${label}.log`),
       });
@@ -188,6 +253,64 @@ test(
     assert.match(unnamed.stderr, /--instance/);
     const originalTimezone = await timezone();
     assert.notEqual(originalTimezone, "America/New_York", "exercise a fresh VM with a different timezone");
+    await t.test("fresh preflight checks reachable package endpoints without requiring Docker or curl", async () => {
+      const result = await docker("exec", name, "/fixture/setup", "--instance", "main", "--pull-policy", "never");
+      await writeFile(join(temporary, "connectivity-passed.log"), result.stdout + result.stderr);
+      assert.equal(result.exitCode, 0, result.stdout + result.stderr);
+      assert.match(result.stdout, /REACHABLE Docker packages: download.docker.com:443.*TLS verified/);
+      assert.match(result.stdout, /REACHABLE Runner registry: skodypublicacr.azurecr.us:443.*TLS verified/);
+      assert.match(result.stdout, /REACHABLE GitHub releases: github.com:443.*TLS verified/);
+      assert.match(
+        result.stdout,
+        /REACHABLE GitHub release assets: release-assets.githubusercontent.com:443.*TLS verified/
+      );
+      assert.match(result.stdout, /Connectivity preflight: PASSED/);
+      assert.match(result.stdout, /ERP connectivity not checked/);
+      assert.equal((await inside("sh", "-c", "command -v docker")).exitCode, 127);
+      assert.notEqual((await inside("test", "-e", deployment)).exitCode, 0);
+    });
+    await t.test("both modes stop at failed registry or ERP connectivity without installing anything", async () => {
+      for (const apply of [false, true]) {
+        for (const endpoint of ["registry", "erp"]) {
+          const args =
+            endpoint === "registry"
+              ? ["--image", "missing-preflight.invalid/runner:fixture"]
+              : [
+                  "--pull-policy",
+                  "never",
+                  "--config",
+                  "/fixture/adapter.config.json",
+                  "--api-key-file",
+                  "/fixture/api-key",
+                  "--skody-url",
+                  "https://fixture.invalid",
+                ];
+          const result = await docker(
+            "exec",
+            name,
+            "/fixture/setup",
+            "--instance",
+            "main",
+            ...args,
+            ...(apply ? ["--apply"] : [])
+          );
+          await writeFile(
+            join(temporary, `connectivity-${endpoint}-${apply ? "apply" : "inspection"}.log`),
+            result.stdout + result.stderr
+          );
+          assert.equal(result.exitCode, 1, result.stdout + result.stderr);
+          assert.match(result.stderr, /Connectivity check failed; no setup changes applied/);
+          assert.match(result.stdout, endpoint === "registry" ? /FAILED Runner registry/ : /FAILED ERP/);
+          assert.doesNotMatch(
+            result.stdout,
+            /Install required packages|Prepare service account|Inspect host and plan changes/
+          );
+          assert.equal((await inside("sh", "-c", "command -v docker")).exitCode, 127);
+          assert.equal((await inside("getent", "passwd", "skody-adapter-main")).exitCode, 2);
+          assert.notEqual((await inside("test", "-e", deployment)).exitCode, 0);
+        }
+      }
+    });
     const preview = await checked(
       "/fixture/setup",
       "--config",
@@ -197,7 +320,8 @@ test(
     );
     assert.match(preview, /Pending setup changes/);
     assert.match(preview, /Facility timezone: America\/New_York/);
-    assert.match(preview, /Inspection only; no changes made/);
+    assert.match(preview, /Inspection only; no setup changes applied/);
+    assert.match(preview, /Runner health check: SKIPPED/);
     await t.test("first terminal inspection validates the instance name without writing", async () => {
       const selected = await interactive(
         "terminal-first-inspection",
@@ -209,7 +333,7 @@ test(
       );
       assert.equal(selected.code, 0, selected.output);
       assert.match(selected.output, /Instance name must be/);
-      assert.match(selected.output, /Inspection only; no changes made/);
+      assert.match(selected.output, /Inspection only; no setup changes applied/);
     });
     assert.equal(await timezone(), originalTimezone, "inspection must not change the VM timezone");
     assert.notEqual(
@@ -261,6 +385,7 @@ test(
     assert.equal(failedCheck.exitCode, 0, failedCheck.stdout + failedCheck.stderr);
     assert.match(failedCheck.stdout, /Fixture health check failed/, failedCheck.stderr);
     assert.match(failedCheck.stdout, /Setup summary: COMPLETE WITH WARNINGS/);
+    assert.match(failedCheck.stdout, /Connectivity preflight: FAILED \(continued with --force\)/);
     assert.match(failedCheck.stdout, /Runner health check: FAILED/);
     assert.doesNotMatch(failedCheck.stdout + failedCheck.stderr, /Setup failed:|Stopped during:/);
     assert.match(await read("/etc/cron.d/skody-adapter-main"), /--scheduled/);
@@ -304,6 +429,56 @@ test(
     assert.equal(scheduled.split("\n").filter((line) => line.startsWith("* ")).length, 1);
     assert.equal(await checked("stat", "-c", "%u:%g:%a", "/etc/cron.d/skody-adapter-main"), "0:0:644");
     assert.match(await checked("/fixture/setup"), /No local setup changes needed/);
+    await t.test("inspection checks installed health without changing setup or pulling images", async () => {
+      const paths = [
+        ".env",
+        "config/adapter.config.json",
+        "secrets/skody-api-key",
+        "compose.yaml",
+        "schedule.json",
+        "adapter-skody-setup",
+        "run.sh",
+      ]
+        .map((path) => `${deployment}/${path}`)
+        .concat("/etc/cron.d/skody-adapter-main");
+      // Inspection must use the installed image even when this channel normally pulls every time.
+      const env = await read(`${deployment}/.env`);
+      await checked("docker", "tag", "skody-integration-runner:local", "fixture.invalid/runner:inspection");
+      await put(
+        `${deployment}/.env`,
+        env
+          .replace("RUNNER_PULL_POLICY=never", "RUNNER_PULL_POLICY=always")
+          .replace("skody-integration-runner:local", "fixture.invalid/runner:inspection") + "\n"
+      );
+      const installed = await checked("stat", "-c", "%n:%i:%u:%g:%a:%y:%z", ...paths);
+      try {
+        for (const checkFails of [true, false]) {
+          await setControl({ checkFails });
+          await checked("rm", "-f", `${deployment}/data/integration-check.json`);
+          const inspection = await inside("/fixture/setup");
+          await writeFile(
+            join(temporary, `inspection-health-${checkFails ? "failed" : "passed"}.log`),
+            inspection.stdout + inspection.stderr
+          );
+          assert.equal(inspection.exitCode, 0, inspection.stdout + inspection.stderr);
+          assert.match(inspection.stdout, checkFails ? /INSPECTION WITH WARNINGS/ : /Setup summary: INSPECTION/);
+          assert.match(inspection.stdout, checkFails ? /Runner health check: FAILED/ : /Runner health check: PASSED/);
+          assert.doesNotMatch(
+            inspection.stdout + inspection.stderr,
+            /Pulling|pull access denied|Installation is complete/
+          );
+          assert.deepEqual(JSON.parse(await read(`${deployment}/data/integration-check.json`)), {
+            uid: Number(uid),
+            gid: Number(gid),
+          });
+          assert.equal(await checked("stat", "-c", "%n:%i:%u:%g:%a:%y:%z", ...paths), installed);
+        }
+      } finally {
+        await put(`${deployment}/.env`, env + "\n");
+        await setControl({});
+      }
+      assert.equal(await read(`${deployment}/.env`), env);
+    });
     await t.test("setup and idle scheduled ticks leave no executions", async () => {
       await pauseCron();
       // Exercise the idle path regardless of whether installation crossed a cron minute.
@@ -474,8 +649,8 @@ test(
             { prompt: "SQL Server hostname: ", input: "prompted.invalid\n" },
             { prompt: "SQL Server port [1433]: ", input: "\n" },
             { prompt: "SQL database: ", input: "prompted-database\n" },
-            { prompt: "Windows domain (empty for no domain) []: ", input: "\n" },
-            { prompt: "SQL Windows username: ", input: "fixture-user\n" },
+            { prompt: "Choose 1 or 2: ", input: "1\n" },
+            { prompt: "SQL login username: ", input: "fixture-user\n" },
             { prompt: "SQL password (hidden): ", input: "prompted-sql-secret\n" },
             { prompt: "Skody integration API key (hidden): ", input: "integration-fixture-key\n" },
             { prompt: "Skody tenant base URL (with https://): ", input: "https://fixture.invalid\n" },
@@ -492,6 +667,8 @@ test(
         assert.equal(config.ERP_CONNECTION.database, "prompted-database");
         assert.equal(config.ERP_CONNECTION.port, 1433);
         assert.equal(config.ERP_CONNECTION.auth.password, "prompted-sql-secret");
+        assert.equal(config.ERP_CONNECTION.auth.type, "sql-credentials");
+        assert.equal(config.ERP_CONNECTION.auth.domain, undefined);
         assert.equal(await read(`${prompted}/secrets/skody-api-key`), "integration-fixture-key");
         assert.equal(await timezone(), originalTimezone);
         const rerun = await interactive(

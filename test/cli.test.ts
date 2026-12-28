@@ -29,6 +29,7 @@ test("help works away from a checkout without root or configuration", () => {
   assert.match(result.stdout, /Ubuntu Server 24.04/);
   assert.match(result.stdout, /--api-key-file/);
   assert.match(result.stdout, /--apply/);
+  assert.match(result.stdout, /--force.*connectivity/);
   assert.match(result.stdout, /--instance/);
   assert.match(result.stdout, /without changing the host timezone/);
   assert.match(result.stdout, /--schedule/);

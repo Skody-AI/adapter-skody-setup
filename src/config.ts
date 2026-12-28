@@ -6,7 +6,9 @@ export interface AdapterConfig {
     server: string;
     port: number;
     database: string;
-    auth: { type: "windows-credentials"; domain: string; username: string; password: string };
+    auth:
+      | { type: "windows-credentials"; domain: string; username: string; password: string }
+      | { type: "sql-credentials"; username: string; password: string };
     encrypt?: boolean;
     trustServerCertificate?: boolean;
   };
@@ -40,8 +42,9 @@ export function validateConfig(value: unknown): AdapterConfig {
       throw new Error(`ERP_CONNECTION.${field} must be boolean.`);
   }
   const auth = object(erp.auth, "ERP_CONNECTION.auth");
-  if (auth.type !== "windows-credentials") throw new Error("ERP_CONNECTION.auth.type must be windows-credentials.");
-  text(auth.domain, "SQL domain", true);
+  if (auth.type !== "windows-credentials" && auth.type !== "sql-credentials")
+    throw new Error("ERP_CONNECTION.auth.type must be windows-credentials or sql-credentials.");
+  if (auth.type === "windows-credentials") text(auth.domain, "SQL domain", true);
   text(auth.username, "SQL username");
   text(auth.password, "SQL password");
   timezoneName(config.IANA_TIMEZONE);

@@ -7,6 +7,7 @@ import type { Options } from "../src/setup.ts";
 import type { Run } from "../src/host.ts";
 import { loadTemplates, renderTemplates } from "../src/templates.ts";
 import { runnerColorArgs } from "../src/console-color.ts";
+import type { Endpoint } from "../src/connectivity.ts";
 
 const temporary = resolve(".agent/temp/tests");
 await mkdir(temporary, { recursive: true });
@@ -38,6 +39,7 @@ async function fixture() {
   const commands: string[][] = [];
   const logs: string[] = [];
   const inputs: Array<string | undefined> = [];
+  const probes: Endpoint[] = [];
   let installs = 0;
   let accountExists = false;
   const state = { timezone: "UTC", timezoneFails: false };
@@ -94,6 +96,11 @@ async function fixture() {
     cronPath: join(root, "cron-job"),
     templates,
     run,
+    probe: async (endpoint: Endpoint) => {
+      probes.push(endpoint);
+      return { ok: true, detail: "fixture connected" };
+    },
+    aptEndpoints: async () => [] as Endpoint[],
     log: (message: string) => {
       logs.push(message);
     },
@@ -112,6 +119,7 @@ async function fixture() {
     key,
     password,
     inputs,
+    probes,
     state,
     options,
     dependencies,
@@ -120,6 +128,152 @@ async function fixture() {
     installs: () => installs,
   };
 }
+
+for (const apply of [false, true]) {
+  test(`${apply ? "apply" : "inspection"} stops on registry connectivity failure before prompts or changes`, async () => {
+    const f = await fixture();
+    try {
+      await assert.rejects(
+        setup(
+          { instance: "main", apply },
+          {
+            ...f.dependencies,
+            probe: async () => ({ ok: false, detail: "DNS: ENOTFOUND" }),
+          }
+        ),
+        /Connectivity check failed; no setup changes applied/
+      );
+      assert.equal(f.installs(), 0);
+      assert.ok(
+        !f.commands.some((args) =>
+          args.some((arg) => ["useradd", "usermod", "enable", "install", "pull", "--check"].includes(arg))
+        )
+      );
+      await assert.rejects(stat(f.directory), { code: "ENOENT" });
+      assert.match(f.logs.join("\n"), /Runner registry: skodypublicacr.azurecr.us:443.*DNS: ENOTFOUND/);
+      assert.match(f.logs.join("\n"), /Connectivity preflight: FAILED/);
+      assert.doesNotMatch(f.logs.join("\n"), /Read and validate configuration/);
+    } finally {
+      await rm(f.root, { recursive: true });
+    }
+  });
+
+  test(`${apply ? "apply" : "inspection"} stops for ERP or tenant failure before planning or changes`, async () => {
+    const f = await fixture();
+    try {
+      await assert.rejects(
+        setup(
+          { ...f.options, apply },
+          {
+            ...f.dependencies,
+            probe: async (endpoint) => ({
+              ok: !["Skody API", "ERP"].includes(endpoint.label),
+              detail: "TCP: ECONNREFUSED",
+            }),
+          }
+        ),
+        /Connectivity check failed/
+      );
+      assert.equal(f.installs(), 0);
+      await assert.rejects(stat(f.directory), { code: "ENOENT" });
+      const output = f.logs.join("\n");
+      assert.match(output, /Skody API: tenant.example.com:443.*ECONNREFUSED/);
+      assert.match(output, /ERP: sql.example.invalid:1433.*ECONNREFUSED/);
+      assert.doesNotMatch(output, /Inspect host and plan changes|secret-api-key|secret-sql-password/);
+    } finally {
+      await rm(f.root, { recursive: true });
+    }
+  });
+
+  test(`${apply ? "apply" : "inspection"} honors --force but keeps failed connectivity visible`, async () => {
+    const f = await fixture();
+    try {
+      await setup(
+        { ...f.options, apply, force: true },
+        {
+          ...f.dependencies,
+          probe: async () => ({ ok: false, detail: "TCP: ECONNREFUSED" }),
+        }
+      );
+      assert.equal(f.installs(), apply ? 1 : 0);
+      assert.match(f.logs.join("\n"), /Continuing despite connectivity failures because --force was supplied/);
+      assert.match(f.logs.join("\n"), /Connectivity preflight: FAILED \(continued with --force\)/);
+      assert.match(f.logs.join("\n"), /Setup summary: (COMPLETE|INSPECTION) WITH WARNINGS/);
+      if (apply) assert.ok(f.commands.some((args) => args.includes("--check")));
+    } finally {
+      await rm(f.root, { recursive: true });
+    }
+  });
+}
+
+test("both modes always check Azure and GitHub with an installed local image and complete packages", async () => {
+  const f = await fixture();
+  try {
+    await setup(f.options, f.dependencies);
+    for (const apply of [false, true]) {
+      f.probes.length = 0;
+      await setup({ instance: "main", apply }, f.dependencies);
+      assert.deepEqual(f.probes, [
+        { label: "Runner registry", host: "skodypublicacr.azurecr.us", port: 443, tls: true },
+        { label: "GitHub releases", host: "github.com", port: 443, tls: true },
+        { label: "GitHub release assets", host: "release-assets.githubusercontent.com", port: 443, tls: true },
+        { label: "Skody API", host: "tenant.example.com", port: 443, tls: true },
+        { label: "ERP", host: "sql.example.invalid", port: 1433, tls: false },
+      ]);
+    }
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+for (const apply of [false, true]) {
+  for (const host of ["skodypublicacr.azurecr.us", "github.com", "release-assets.githubusercontent.com"]) {
+    test(`${apply ? "apply" : "inspection"} stops when ${host} is unavailable even with --pull-policy never`, async () => {
+      const f = await fixture();
+      try {
+        await assert.rejects(
+          setup(
+            { instance: "main", apply, pullPolicy: "never" },
+            {
+              ...f.dependencies,
+              probe: async (endpoint) => ({ ok: endpoint.host !== host, detail: "DNS: ENOTFOUND" }),
+            }
+          ),
+          /Connectivity check failed; no setup changes applied/
+        );
+        assert.equal(f.installs(), 0);
+        await assert.rejects(stat(f.directory), { code: "ENOENT" });
+        assert.doesNotMatch(f.logs.join("\n"), /Read and validate configuration/);
+        assert.ok(f.logs.some((line) => line.includes("FAILED") && line.includes(host)));
+      } finally {
+        await rm(f.root, { recursive: true });
+      }
+    });
+  }
+}
+
+test("missing packages check configured APT endpoints before package installation", async () => {
+  const f = await fixture();
+  try {
+    await assert.rejects(
+      setup(f.options, {
+        ...f.dependencies,
+        run: (args, options) =>
+          args[0] === "dpkg-query" && args.at(-1) === "cron"
+            ? Promise.resolve({ code: 1, stdout: "" })
+            : f.dependencies.run(args, options),
+        aptEndpoints: async () => [{ label: "APT repository", host: "mirror.example.invalid", port: 80, tls: false }],
+        probe: async (endpoint) => ({ ok: endpoint.label !== "APT repository", detail: "TCP timed out after 10s" }),
+      }),
+      /Connectivity check failed/
+    );
+    assert.match(f.logs.join("\n"), /APT repository: mirror.example.invalid:80/);
+    assert.equal(f.installs(), 0);
+    await assert.rejects(stat(f.directory), { code: "ENOENT" });
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
 
 test("sets up private files, enables services, and never starts the snapshot", async () => {
   const f = await fixture();
@@ -324,7 +478,10 @@ test("inspection on a fresh host reports missing setup without asking for inputs
     assert.match(output, /Adapter configuration is needed/);
     assert.match(output, /API key is needed/);
     assert.match(output, /Tenant URL is needed/);
-    assert.match(output, /Inspection only; no changes made/);
+    assert.match(output, /Inspection only; no setup changes applied/);
+    assert.match(output, /Runner health check: SKIPPED/);
+    assert.match(output, /Missing installed path: .*\.env/);
+    assert.ok(!f.commands.some((args) => args.includes("--check")));
   } finally {
     await rm(f.root, { recursive: true });
   }
@@ -337,7 +494,14 @@ test("inspection reports a configured installation without rewriting files or in
     // A previous execution's contents must have no influence on setup inspection.
     await mkdir(join(f.directory, "data/runs/broken"), { recursive: true });
     await writeFile(join(f.directory, "data/runs/broken/diagnostics.ndjson"), "invalid log");
-    const paths = [".env", "config/adapter.config.json", "secrets/skody-api-key", "adapter-skody-setup"];
+    const paths = [
+      ".env",
+      "config/adapter.config.json",
+      "secrets/skody-api-key",
+      "adapter-skody-setup",
+      "schedule.json",
+      "compose.yaml",
+    ];
     const before = await Promise.all(paths.map((path) => stat(join(f.directory, path))));
     const cronBefore = await stat(f.dependencies.cronPath);
     f.logs.length = 0;
@@ -353,14 +517,15 @@ test("inspection reports a configured installation without rewriting files or in
     }
     assert.ok(
       f.commands.every((args) =>
-        ["dpkg", "dpkg-query", "docker", "getent", "id", "systemctl", "timedatectl"].includes(args[0])
+        ["dpkg", "dpkg-query", "docker", "getent", "id", "systemctl", "timedatectl", "runuser"].includes(args[0])
       )
     );
-    assert.ok(
-      !f.commands.some((args) =>
-        args.some((arg) => ["enable", "start", "login", "pull", "info", "inspect", "run"].includes(arg))
-      )
-    );
+    assert.ok(!f.commands.some((args) => args.some((arg) => ["enable", "start", "login", "pull"].includes(arg))));
+    assert.ok(f.commands.at(-1)?.includes("--check"));
+    assert.ok(f.commands.at(-1)?.includes("--pull"));
+    assert.ok(f.commands.at(-1)?.includes("never"));
+    assert.match(f.logs.join("\n"), /Runner health check: PASSED/);
+    assert.equal(await readFile(join(f.directory, "data/runs/broken/diagnostics.ndjson"), "utf8"), "invalid log");
   } finally {
     await rm(f.root, { recursive: true });
   }
@@ -389,6 +554,8 @@ test("inspection reports permission, identity, executable and group repairs with
     assert.match(output, /Replace the installed setup executable/);
     assert.match(output, /Add skody-adapter-main to the docker group/);
     assert.match(output, /Enable docker.service at boot/);
+    assert.match(output, /Runner health check: SKIPPED/);
+    assert.match(output, /Installed RUNNER_UID and RUNNER_GID must match/);
     assert.doesNotMatch(output, /secret-api-key|secret-sql-password/);
     assert.equal((await stat(key)).mode & 0o777, 0o644);
     assert.equal(await readFile(join(f.directory, ".env"), "utf8"), env);
@@ -398,6 +565,69 @@ test("inspection reports permission, identity, executable and group repairs with
     await rm(f.root, { recursive: true });
   }
 });
+
+test("inspection checks health despite pending executable and schedule changes; failure is a warning", async () => {
+  const f = await fixture();
+  try {
+    await setup(f.options, f.dependencies);
+    await writeFile(f.dependencies.executable, "new executable");
+    const cron = await readFile(f.dependencies.cronPath, "utf8");
+    const schedule = await readFile(join(f.directory, "schedule.json"), "utf8");
+    f.logs.length = 0;
+    f.commands.length = 0;
+    const run: Run = async (args, options) => {
+      const result = await f.dependencies.run(args, options);
+      return args.includes("--check") ? { code: 1, stdout: "" } : result;
+    };
+    await setup({ instance: "main", apply: false, deltaSchedule: "0 * * * *" }, { ...f.dependencies, run });
+    assert.match(f.logs.join("\n"), /Replace the installed setup executable/);
+    assert.match(f.logs.join("\n"), /Setup summary: INSPECTION WITH WARNINGS/);
+    assert.match(f.logs.join("\n"), /Runner health check: FAILED/);
+    assert.doesNotMatch(f.logs.join("\n"), /Installation is complete and schedules are enabled/);
+    assert.equal(await readFile(f.dependencies.cronPath, "utf8"), cron);
+    assert.equal(await readFile(join(f.directory, "schedule.json"), "utf8"), schedule);
+    assert.equal(await readFile(join(f.directory, "adapter-skody-setup"), "utf8"), "fixture executable");
+    assert.equal(f.installs(), 1);
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+for (const missing of ["schedule.json", "data", "account", "docker", "compose", "image"] as const) {
+  test(`inspection skips health with a reason when installed ${missing} is unavailable`, async () => {
+    const f = await fixture();
+    try {
+      await setup(f.options, f.dependencies);
+      if (missing === "schedule.json" || missing === "data") await rm(join(f.directory, missing), { recursive: true });
+      f.logs.length = 0;
+      f.commands.length = 0;
+      const run: Run = async (args, options) => {
+        if (missing === "account" && args[0] === "getent") return { code: 2, stdout: "" };
+        if (
+          args[0] === "runuser" &&
+          ((missing === "docker" && args.includes("info")) ||
+            (missing === "compose" && args.includes("--quiet")) ||
+            (missing === "image" && args.includes("inspect")))
+        )
+          return { code: 1, stdout: "" };
+        return f.dependencies.run(args, options);
+      };
+      await setup({ instance: "main", apply: false }, { ...f.dependencies, run });
+      assert.match(f.logs.join("\n"), /Runner health check: SKIPPED/);
+      assert.match(
+        f.logs.join("\n"),
+        /Missing installed path|Service account .* not installed|Docker is unavailable|Compose configuration is not usable|not available locally/
+      );
+      assert.ok(!f.commands.some((args) => args.includes("--check")));
+      assert.ok(!f.commands.some((args) => args.includes("pull")));
+      assert.equal(f.installs(), 1);
+      if (missing === "schedule.json" || missing === "data")
+        await assert.rejects(stat(join(f.directory, missing)), { code: "ENOENT" });
+    } finally {
+      await rm(f.root, { recursive: true });
+    }
+  });
+}
 
 test("inspection with registry credentials does not log in, pull, or print secrets", async () => {
   const f = await fixture();
@@ -418,8 +648,16 @@ test("invalid JSON and missing unattended inputs fail before host changes", asyn
   try {
     await writeFile(f.source, "not JSON");
     await assert.rejects(setup(f.options, f.dependencies), /valid JSON/);
+    await assert.rejects(setup({ ...f.options, force: true }, f.dependencies), /valid JSON/);
     await assert.rejects(setup({ instance: "main", apply: true }, f.dependencies), /Missing input/);
-    assert.deepEqual(f.commands, []);
+    assert.ok(
+      f.commands.every(
+        (args) =>
+          ["dpkg", "dpkg-query"].includes(args[0]) ||
+          ["docker --version", "docker compose version"].includes(args.join(" "))
+      )
+    );
+    await assert.rejects(stat(f.directory), { code: "ENOENT" });
     assert.equal(f.installs(), 0);
   } finally {
     await rm(f.root, { recursive: true });
