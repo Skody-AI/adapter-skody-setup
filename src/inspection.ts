@@ -61,7 +61,6 @@ export async function inspectSetup(options: Inspection): Promise<string[]> {
     [".env", 0o600, account],
     ["config/adapter.config.json", 0o600, account],
     ["secrets/skody-api-key", 0o600, account],
-    ["run.lock", 0o600, account],
   ];
   if (options.registry) paths.push([".docker/config.json", 0o600, account]);
   for (const [name, mode, owner] of paths) {
@@ -73,10 +72,6 @@ export async function inspectSetup(options: Inspection): Promise<string[]> {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       changes.push(`Create ${chalk.cyan(path)}.`);
       continue;
-    }
-    // The launcher checks its lock after opening diagnostics; keep this check local to setup.
-    if (name === "run.lock" && (!info.isFile() || info.nlink !== 1)) {
-      throw new Error(`Expected a regular file without links: ${path}`);
     }
     if ((info.mode & 0o7777) !== mode || !owner || info.uid !== owner.uid || info.gid !== owner.gid) {
       changes.push(`Repair ownership or permissions: ${chalk.cyan(path)}.`);

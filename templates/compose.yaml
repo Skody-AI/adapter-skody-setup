@@ -2,7 +2,7 @@ name: skody-adapter-{{INSTANCE}}
 services:
   adapter:
     image: ${ADAPTER_IMAGE:?Set ADAPTER_IMAGE to the supplied Azure Government ACR release tag}
-    # Run once per invocation; cron owns the schedule.
+    # Cron supplies ticks; the updateable image owns scheduling and execution.
     init: true
     restart: "no"
     # Setup records the host service account's identity so all run files have one owner.
@@ -15,9 +15,17 @@ services:
       SKODY_API_KEY_FILE: /run/secrets/skody-api-key
       RUNNER_DATA_DIR: /data
       RUNNER_EXECUTION_ID: ${RUNNER_EXECUTION_ID:-}
+      RUNNER_HOST_BOOT_ID: ${RUNNER_HOST_BOOT_ID:-}
+      RUNNER_SCHEDULE_FILE: /run/skody/schedule.json
       RUNNER_RETENTION_DAYS: ${RUNNER_RETENTION_DAYS:-7}
       RUNNER_TIMEOUT_SECONDS: ${RUNNER_TIMEOUT_SECONDS:-3600}
     volumes:
+      - type: bind
+        source: ./schedule.json
+        target: /run/skody/schedule.json
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ./config
         target: /config

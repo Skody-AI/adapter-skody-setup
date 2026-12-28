@@ -125,7 +125,7 @@ test("sets up private files, enables services, and never starts the snapshot", a
   const f = await fixture();
   try {
     await setup(f.options, f.dependencies);
-    for (const path of [".env", "config/adapter.config.json", "secrets/skody-api-key", "run.lock"])
+    for (const path of [".env", "config/adapter.config.json", "secrets/skody-api-key"])
       assert.equal((await stat(join(f.directory, path))).mode & 0o777, 0o600);
     for (const path of ["config", "secrets", "data", ".docker"])
       assert.equal((await stat(join(f.directory, path))).mode & 0o777, 0o700);
@@ -148,13 +148,14 @@ test("sets up private files, enables services, and never starts the snapshot", a
     for (const service of ["docker.service", "cron.service"])
       assert.ok(f.commands.some((args) => args.join(" ") === `systemctl enable --now ${service}`));
     const cron = await readFile(f.dependencies.cronPath, "utf8");
-    assert.match(cron, /^\* \* \* \* \* skody-adapter-main .* --mode snapshot --scheduled$/m);
-    assert.match(cron, /^\* \* \* \* \* skody-adapter-main .* --mode delta --scheduled$/m);
+    assert.match(cron, /^\* \* \* \* \* skody-adapter-main .* --scheduled$/m);
+    assert.equal(cron.split("\n").filter((line) => line.startsWith("* ")).length, 1);
     assert.ok(f.commands.some((args) => args.includes("config") && args.includes("--quiet")));
     assert.ok(!f.commands.some((args) => args.includes("pull") || args.includes("crontab")));
     const check = f.commands.find((args) => args.includes("--check"));
     assert.ok(check);
-    assert.ok(check.includes("run.lock"));
+    assert.ok(!check.includes("flock"));
+    await assert.rejects(stat(join(f.directory, "run.lock")), { code: "ENOENT" });
     assert.ok(check.includes("90s"));
     assert.deepEqual(check.slice(check.indexOf("run")), [
       "run",
@@ -226,7 +227,7 @@ test("explicit replacement settings fail without changing an existing deployment
   }
 });
 
-test("migration refreshes only runtime IDs while retaining settings, run artifacts and the lock inode", async () => {
+test("migration refreshes only runtime IDs while retaining settings and run artifacts", async () => {
   const f = await fixture();
   try {
     await setup(f.options, f.dependencies);
@@ -237,14 +238,12 @@ test("migration refreshes only runtime IDs while retaining settings, run artifac
     await writeFile(join(f.directory, ".env"), `${env}# Customer comment\n`);
     await mkdir(join(f.directory, "data/runs/old"), { recursive: true });
     await writeFile(join(f.directory, "data/runs/old/console.log"), "old startup failure\n");
-    const lock = await stat(join(f.directory, "run.lock"));
     await setup({ instance: "main", apply: true }, f.dependencies);
     const updated = await readFile(join(f.directory, ".env"), "utf8");
     assert.match(updated, /RUNNER_RETENTION_DAYS=14/);
     assert.match(updated, /# Customer comment/);
     assert.equal(updated.match(/^RUNNER_UID=/gm)?.length, 1);
     assert.match(updated, new RegExp(`RUNNER_UID=${process.getuid!()}\nRUNNER_GID=${process.getgid!()}`));
-    assert.equal((await stat(join(f.directory, "run.lock"))).ino, lock.ino);
     assert.equal(await readFile(join(f.directory, "data/runs/old/console.log"), "utf8"), "old startup failure\n");
     assert.ok(
       f.commands.some(
@@ -265,7 +264,7 @@ test("inspection with supplied inputs leaves packages and filesystem untouched",
     assert.equal(f.installs(), 0);
     assert.equal(f.state.timezone, "UTC");
     assert.match(f.logs.join("\n"), /Facility timezone: America\/New_York/);
-    assert.match(f.logs.join("\n"), /Target snapshot schedule: 0 1 \* \* \* \(America\/New_York\)/);
+    assert.match(f.logs.join("\n"), /Snapshot window: \* 1-2 \* \* \* \(America\/New_York\)/);
     assert.ok(!f.commands.some((args) => args[0] === "timedatectl" && args[1] === "set-timezone"));
     await assert.rejects(stat(f.directory), { code: "ENOENT" });
   } finally {
@@ -338,7 +337,7 @@ test("inspection reports a configured installation without rewriting files or in
     // A previous execution's contents must have no influence on setup inspection.
     await mkdir(join(f.directory, "data/runs/broken"), { recursive: true });
     await writeFile(join(f.directory, "data/runs/broken/diagnostics.ndjson"), "invalid log");
-    const paths = [".env", "config/adapter.config.json", "secrets/skody-api-key", "run.lock", "adapter-skody-setup"];
+    const paths = [".env", "config/adapter.config.json", "secrets/skody-api-key", "adapter-skody-setup"];
     const before = await Promise.all(paths.map((path) => stat(join(f.directory, path))));
     const cronBefore = await stat(f.dependencies.cronPath);
     f.logs.length = 0;
@@ -538,39 +537,91 @@ test("a public image pull failure does not enable scheduling or report success",
 });
 
 for (const code of [1, 75, 124]) {
-  test(`runner health check exit ${code} prevents scheduling and setup success`, async () => {
+  test(`runner health check exit ${code} leaves setup complete with schedules enabled and a warning`, async () => {
     const f = await fixture();
     try {
-      const run: Run = (args, options) => {
-        if (!args.includes("--check")) return f.dependencies.run(args, options);
+      const run: Run = async (args, options) => {
+        const result = await f.dependencies.run(args, options);
+        if (!args.includes("--check")) return result;
         assert.equal(options?.inherit, true);
         assert.equal(options?.env?.DOCKER_CONFIG, join(f.directory, ".docker"));
         assert.deepEqual(args.slice(0, 4), ["runuser", "--user", "skody-adapter-main", "--"]);
-        return Promise.resolve({ code, stdout: "" });
+        assert.deepEqual(args.slice(4, 8), ["timeout", "--kill-after=30s", "90s", "docker"]);
+        assert.equal(
+          JSON.parse(await readFile(join(f.directory, "schedule.json"), "utf8")).snapshotSchedule,
+          "30 2 * * *"
+        );
+        assert.match(await readFile(f.dependencies.cronPath, "utf8"), /--scheduled/);
+        assert.ok(f.commands.some((command) => command.join(" ") === "systemctl enable --now cron.service"));
+        return { code, stdout: "" };
       };
-      await assert.rejects(setup(f.options, { ...f.dependencies, run }), new RegExp(`exit ${code}`));
+      await setup({ ...f.options, snapshotSchedule: "30 2 * * *" }, { ...f.dependencies, run });
       assert.equal(f.state.timezone, "UTC");
-      await assert.rejects(stat(f.dependencies.cronPath), { code: "ENOENT" });
-      assert.ok(!f.logs.some((line) => /Setup complete|health check passed/.test(line)));
-      assert.ok(!f.commands.some((args) => args.join(" ") === "systemctl enable --now cron.service"));
+      assert.ok(f.commands.at(-1)?.includes("--check"), "the health check must be the final command");
+      assert.ok(f.logs.some((line) => line.includes(`Runner health check failed (exit ${code})`)));
+      assert.ok(f.logs.some((line) => line.includes("Setup summary: COMPLETE WITH WARNINGS")));
+      assert.ok(f.logs.some((line) => line.includes("Installation is complete and schedules are enabled")));
+      assert.ok(f.logs.some((line) => line.includes("Runner health check: FAILED")));
+      assert.ok(!f.logs.some((line) => /Stopped during|health check passed/.test(line)));
     } finally {
       await rm(f.root, { recursive: true });
     }
   });
 }
 
-test("a failed health check preserves the existing schedule on rerun", async () => {
+test("schedule changes survive a failed final health check and a healthy rerun clears the warning", async () => {
   const f = await fixture();
   try {
     await setup(f.options, f.dependencies);
-    const before = await readFile(f.dependencies.cronPath, "utf8");
+    const config = await readFile(join(f.directory, "config/adapter.config.json"), "utf8");
     const run: Run = (args, options) =>
       args.includes("--check") ? Promise.resolve({ code: 1, stdout: "" }) : f.dependencies.run(args, options);
-    await assert.rejects(
-      setup({ instance: "main", apply: true, snapshotSchedule: "*/5 * * * *" }, { ...f.dependencies, run }),
-      /exit 1/
-    );
-    assert.equal(await readFile(f.dependencies.cronPath, "utf8"), before);
+    f.logs.length = 0;
+    await setup({ instance: "main", apply: true, snapshotSchedule: "*/5 * * * *" }, { ...f.dependencies, run });
+    const schedule = await readFile(join(f.directory, "schedule.json"), "utf8");
+    assert.equal(JSON.parse(schedule).snapshotSchedule, "*/5 * * * *");
+    assert.equal(await readFile(join(f.directory, "config/adapter.config.json"), "utf8"), config);
+    assert.ok(f.logs.some((line) => line.includes("Setup summary: COMPLETE WITH WARNINGS")));
+    f.logs.length = 0;
+    await setup({ instance: "main", apply: true }, f.dependencies);
+    assert.equal(await readFile(join(f.directory, "schedule.json"), "utf8"), schedule);
+    assert.ok(f.logs.some((line) => line.includes("Runner health check: PASSED")));
+    assert.ok(f.logs.some((line) => line === "Setup summary: COMPLETE"));
+    assert.ok(!f.logs.some((line) => line.includes("WARNINGS")));
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("a final health-check process error warns without undoing installation", async () => {
+  const f = await fixture();
+  try {
+    const run: Run = async (args, options) => {
+      if (args.includes("--check")) throw new Error("Cannot start the check process.");
+      return f.dependencies.run(args, options);
+    };
+    await setup(f.options, { ...f.dependencies, run });
+    assert.ok((await stat(join(f.directory, "schedule.json"))).isFile());
+    assert.ok((await stat(f.dependencies.cronPath)).isFile());
+    assert.ok(f.logs.some((line) => line.includes("Runner health check could not run")));
+    assert.ok(f.logs.some((line) => line.includes("Setup summary: COMPLETE WITH WARNINGS")));
+  } finally {
+    await rm(f.root, { recursive: true });
+  }
+});
+
+test("a local scheduling service failure still fails setup before the final health check", async () => {
+  const f = await fixture();
+  try {
+    const run: Run = async (args, options) => {
+      const result = await f.dependencies.run(args, options);
+      return args.join(" ") === "systemctl enable --now cron.service" ? { code: 1, stdout: "" } : result;
+    };
+    await assert.rejects(setup(f.options, { ...f.dependencies, run }), /cron.service failed/);
+    assert.ok(!f.commands.some((args) => args.includes("--check")));
+    assert.ok(f.logs.some((line) => line.includes("Setup summary: FAILED")));
+    assert.ok(f.logs.some((line) => line.includes("Stopped during: Enable instance schedules")));
+    assert.ok(!f.logs.some((line) => line.includes("Setup complete")));
   } finally {
     await rm(f.root, { recursive: true });
   }
@@ -598,7 +649,7 @@ test("private ACR setup passes the password through stdin, secures Docker config
       "install-01",
       "--password-stdin",
     ]);
-    assert.ok(f.commands[pull].includes("run.lock"));
+    assert.ok(!f.commands[pull].includes("flock"));
     assert.ok(f.commands[pull].includes("300s"));
     assert.doesNotMatch(JSON.stringify([f.logs, f.commands]), /secret-registry-password/);
     const env = await readFile(join(f.directory, ".env"), "utf8");
@@ -608,7 +659,7 @@ test("private ACR setup passes the password through stdin, secures Docker config
     assert.deepEqual(await readdir(join(f.directory, "secrets")), ["skody-api-key"]);
     const check = f.commands.findIndex((args) => args.includes("--check"));
     assert.ok(check > pull);
-    assert.ok(f.commands.findIndex((args) => args.join(" ") === "systemctl enable --now cron.service") > check);
+    assert.ok(f.commands.findIndex((args) => args.join(" ") === "systemctl enable --now cron.service") < check);
     assert.ok(f.commands.filter((args) => args.includes("run")).every((args) => args.includes("--check")));
     assert.ok(!f.commands.some((args) => args.includes("crontab")));
   } finally {

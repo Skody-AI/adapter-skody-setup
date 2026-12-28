@@ -1,12 +1,11 @@
-import { constants, createReadStream } from "node:fs";
+import { constants } from "node:fs";
 import { open, readFile, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
 import { formatConsoleMessage, prepareLogRecord, type LogRecord } from "./logging.ts";
 import { tenantOrigin } from "./config.ts";
 
-export type LauncherEvent = "execution.finished" | "execution.skipped" | "launcher.error" | "launcher.finished";
+export type LauncherEvent = "execution.finished" | "execution.skipped";
 
 interface Context {
   directory: string;
@@ -18,7 +17,7 @@ interface Context {
   fetch: typeof fetch;
 }
 
-/** The launcher reports its own result; the container owns snapshot diagnostics. */
+/** Immediate reporting for failures that prevent the container from handling an invocation. */
 export class LauncherDiagnostics {
   private readonly path: string;
   private readonly context: Context;
@@ -26,27 +25,6 @@ export class LauncherDiagnostics {
   constructor(context: Context) {
     this.context = context;
     this.path = join(context.directory, "data/runs", context.executionId, "diagnostics.ndjson");
-  }
-
-  /** Avoid a second failure report when the container already recorded its outcome. */
-  async finished(): Promise<boolean> {
-    const input = createReadStream(this.path);
-    const lines = createInterface({ input, crlfDelay: Infinity });
-    try {
-      for await (const line of lines) {
-        try {
-          if (JSON.parse(line).metadata?.event === "execution.finished") return true;
-        } catch {
-          /* A partial line must not hide earlier complete records. */
-        }
-      }
-    } catch {
-      // Unavailable diagnostics cannot replace Docker's original exit code.
-    } finally {
-      lines.close();
-      input.destroy();
-    }
-    return false;
   }
 
   /** Reporting is best effort and never changes the command's exit code. */
@@ -60,9 +38,9 @@ export class LauncherDiagnostics {
         startTime,
         duration: Date.now() - Date.parse(startTime),
         event,
-        stage: event === "launcher.finished" ? "launcher" : "startup",
+        stage: "startup",
         step,
-        ...(event.startsWith("launcher.") ? { launcherExitCode: code } : { exitCode: code }),
+        exitCode: code,
         ...(event === "execution.skipped" ? { reason: "overlap" } : {}),
       };
       const record: LogRecord = { timestamp: new Date().toISOString(), level, message, metadata };
@@ -73,20 +51,28 @@ export class LauncherDiagnostics {
         fallback: () => ({ ...record, metadata: { ...metadata, truncated: true } }),
       });
       if (!prepared) throw new Error("Cannot prepare launcher diagnostics.");
-      await consoleFile.write(
-        formatConsoleMessage(level, message, [{ executionId, duration: metadata.duration }], {
-          timestamp: record.timestamp,
-        }) + "\n"
-      );
-      const file = await open(
-        this.path,
-        constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
-        0o600
-      );
+      await consoleFile
+        .write(
+          formatConsoleMessage(level, message, [{ executionId, duration: metadata.duration }], {
+            timestamp: record.timestamp,
+          }) + "\n"
+        )
+        .catch(() => {});
       try {
-        await file.write(prepared.line);
-      } finally {
-        await file.close();
+        const file = await open(
+          this.path,
+          constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
+          0o600
+        );
+        try {
+          await file.write(prepared.line);
+        } finally {
+          await file.close();
+        }
+      } catch {
+        // A broken data directory must not suppress the independent bootstrap report.
+        await consoleFile.write(prepared.line).catch(() => {});
+        await consoleFile.write("Cannot write launcher diagnostics; record kept in captured output.\n").catch(() => {});
       }
       await this.upload(prepared.line);
     } catch {
@@ -116,13 +102,16 @@ export class LauncherDiagnostics {
       const origin = tenantOrigin(env().SKODY_URL ?? "");
       const key = (await readFile(join(directory, "secrets/skody-api-key"), "utf8")).trim();
       if (!/^[A-Za-z0-9._-]+$/.test(key)) return;
-      const response = await fetch(`${origin}/api/integrations/canonical/v1/executions/${executionId}/logs`, {
-        method: "POST",
-        redirect: "error",
-        signal: AbortSignal.timeout(5000),
-        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/x-ndjson" },
-        body: line,
-      });
+      const response = await fetch(
+        `${origin}/api/integrations/canonical/v1/executions/${encodeURIComponent(executionId)}/logs`,
+        {
+          method: "POST",
+          redirect: "error",
+          signal: AbortSignal.timeout(5000),
+          headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/x-ndjson" },
+          body: line,
+        }
+      );
       await response.body?.cancel();
       if (response.ok) return;
       warning = `Launcher diagnostics upload failed (HTTP ${response.status}).`;

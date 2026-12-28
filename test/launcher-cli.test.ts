@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
+import { transform } from "esbuild";
 
 const temporary = resolve(".agent/temp/launcher-cli-tests");
 await mkdir(temporary, { recursive: true });
@@ -33,17 +34,13 @@ async function fixture(t: TestContext) {
   await writeFile(join(directory, ".env"), "RUNNER_PULL_POLICY=never\nSKODY_URL=https://test.invalid\n");
   await writeFile(
     join(directory, "bin/docker"),
-    `#!${process.execPath}
-import fs from 'node:fs';
-console.log('synthetic Docker stdout');
-console.error('synthetic Docker stderr');
-if (process.env.TEST_DOCKER_WAIT === '1') {
-  process.on('SIGTERM', () => { console.error('Docker received SIGTERM'); process.exit(143); });
-  process.on('SIGINT', () => { console.error('Docker received SIGINT'); process.exit(130); });
-  fs.writeFileSync(process.env.TEST_DOCKER_READY, String(process.pid));
-  setInterval(() => {}, 1000);
-} else process.exit(Number(process.env.TEST_DOCKER_EXIT || 0));
-`,
+    `#!${process.execPath}\n` +
+      (
+        await transform(await readFile(new URL("./fixtures/docker.ts", import.meta.url), "utf8"), {
+          loader: "ts",
+          format: "esm",
+        })
+      ).code,
     { mode: 0o755 }
   );
   const start = (extra: NodeJS.ProcessEnv = {}) => {
@@ -88,23 +85,18 @@ if (process.env.TEST_DOCKER_WAIT === '1') {
   const logs = async () => {
     const [id] = await readdir(join(directory, "data/runs"));
     return {
-      console: await readFile(join(directory, "data/runs", id, "console.log"), "utf8"),
+      console: await readFile(join(directory, "data/runs", id, "launcher.log"), "utf8"),
       diagnostics: await readFile(join(directory, "data/runs", id, "diagnostics.ndjson"), "utf8").catch(() => ""),
     };
   };
   return { directory, start, logs };
 }
 
-test("the installed wrapper runs the bundled command and captures both output streams", async (t) => {
+test("the installed wrapper maps idle exit 76 to success and removes the run directory", async (t) => {
   const f = await fixture(t);
   const invocation = f.start();
   assert.equal(await invocation.result, 0, invocation.output());
-  const logs = await f.logs();
-  assert.match(logs.console, /synthetic Docker stdout/);
-  assert.match(logs.console, /synthetic Docker stderr/);
-  const record = JSON.parse(logs.diagnostics);
-  assert.equal(record.metadata.event, "launcher.finished");
-  assert.equal(record.metadata.output, undefined);
+  assert.deepEqual(await readdir(join(f.directory, "data/runs")), []);
 });
 
 test("wrapper preserves the Docker exit code and writes startup NDJSON", async (t) => {
@@ -112,8 +104,18 @@ test("wrapper preserves the Docker exit code and writes startup NDJSON", async (
   const invocation = f.start({ TEST_DOCKER_EXIT: "23" });
   assert.equal(await invocation.result, 23, invocation.output());
   const record = JSON.parse((await f.logs()).diagnostics);
-  assert.equal(record.metadata.event, "launcher.error");
-  assert.equal(record.metadata.launcherExitCode, 23);
+  assert.match((await f.logs()).console, /synthetic Docker stdout/);
+  assert.match((await f.logs()).console, /synthetic Docker stderr/);
+  assert.equal(record.metadata.event, "execution.finished");
+  assert.equal(record.metadata.exitCode, 23);
+});
+
+test("wrapper maps recorded runner failure 77 to exit 1 without a duplicate report", async (t) => {
+  const f = await fixture(t);
+  const invocation = f.start({ TEST_DOCKER_EXIT: "77" });
+  assert.equal(await invocation.result, 1, invocation.output());
+  assert.match((await f.logs()).console, /synthetic Docker stdout/);
+  assert.equal((await f.logs()).diagnostics, "");
 });
 
 test("the executable ignores .env.local and reads the deployment's explicit .env", async (t) => {
@@ -121,7 +123,7 @@ test("the executable ignores .env.local and reads the deployment's explicit .env
   await writeFile(join(f.directory, ".env.local"), "RUNNER_PULL_POLICY=unexpected-autoload\n");
   const invocation = f.start();
   assert.equal(await invocation.result, 0, invocation.output());
-  assert.match((await f.logs()).console, /synthetic Docker stdout/);
+  assert.deepEqual(await readdir(join(f.directory, "data/runs")), []);
 });
 
 test("the executable does not load an ambient bunfig preload", async (t) => {
@@ -130,7 +132,7 @@ test("the executable does not load an ambient bunfig preload", async (t) => {
   await writeFile(join(f.directory, "preload.ts"), 'throw new Error("Unexpected bunfig preload");\n');
   const invocation = f.start();
   assert.equal(await invocation.result, 0, invocation.output());
-  assert.match((await f.logs()).console, /synthetic Docker stdout/);
+  assert.deepEqual(await readdir(join(f.directory, "data/runs")), []);
 });
 
 for (const [signal, code] of [
@@ -138,7 +140,7 @@ for (const [signal, code] of [
   ["SIGINT", 130],
 ] as const)
   test(
-    `operator ${signal} reaches the running command and releases the launcher lock`,
+    `operator ${signal} reaches the running command and allows the next invocation`,
     { timeout: 15000 },
     async (t) => {
       const f = await fixture(t);
@@ -153,6 +155,7 @@ for (const [signal, code] of [
       invocation.child.kill(signal);
       assert.equal(await invocation.result, code);
       assert.ok((await f.logs()).console.includes(`Docker received ${signal}`));
+      await pause(1100); // Execution IDs have second precision.
       const next = f.start();
       assert.equal(await next.result, 0, next.output());
     }

@@ -22,20 +22,9 @@ export const run: Run = async (args, options = {}) => {
   // Always provision the local Linux daemon, independent of the caller's Docker context.
   for (const key of ["DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"]) delete env[key];
   // Compose must validate the installed .env, not overrides inherited by sudo.
-  for (const key of [
-    "COMPOSE_PROJECT_NAME",
-    "COMPOSE_FILE",
-    "COMPOSE_ENV_FILES",
-    "ADAPTER_IMAGE",
-    "SKODY_URL",
-    "RUNNER_TIMEOUT_SECONDS",
-    "RUNNER_RETENTION_DAYS",
-    "RUNNER_EXECUTION_ID",
-    "RUNNER_PULL_POLICY",
-    "RUNNER_UID",
-    "RUNNER_GID",
-  ])
-    delete env[key];
+  for (const key of Object.keys(env))
+    if (key.startsWith("RUNNER_") || key.startsWith("COMPOSE_") || key === "ADAPTER_IMAGE" || key === "SKODY_URL")
+      delete env[key];
   const result = await $({
     quiet: true,
     nothrow: true,

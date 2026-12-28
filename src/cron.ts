@@ -6,7 +6,7 @@ import { validateSchedule } from "./cron-expression.ts";
 import { parseSchedule, type Schedule } from "./schedule.ts";
 export { validateSchedule } from "./cron-expression.ts";
 
-export const defaultSnapshotSchedule = "0 1 * * *";
+export const defaultSnapshotSchedule = "* 1-2 * * *";
 export const defaultDeltaSchedule = "5,25,45 * * * *";
 
 export interface CronPlan {
@@ -19,7 +19,7 @@ export interface CronPlan {
   changes: string[];
 }
 
-/** Ubuntu cron wakes the launcher; the launcher evaluates each facility's wall-clock schedule. */
+/** Ubuntu cron supplies ticks; the runner image evaluates the facility's wall-clock schedule. */
 export async function inspectCron(options: {
   path: string;
   directory: string;
@@ -53,12 +53,11 @@ export async function inspectCron(options: {
   const command = `${join(options.directory, "adapter-skody-setup")} run --instance ${options.instance}`;
   const contents = [
     `# Managed by Skody setup for instance ${options.instance}.`,
-    "# Edit timing through setup or schedule.json. The launcher applies the facility timezone.",
-    ...(["snapshot", "delta"] as const).map((mode) => {
-      const expression = mode === "snapshot" ? snapshotSchedule : deltaSchedule;
-      const reboot = expression === "@reboot";
-      return `${reboot ? "@reboot" : "* * * * *"} ${options.serviceUser} ${command} --mode ${mode} --scheduled${reboot ? " --reboot" : ""}`;
-    }),
+    "# Edit timing through setup or schedule.json. The runner image applies the facility timezone.",
+    `* * * * * ${options.serviceUser} ${command} --scheduled`,
+    ...([snapshotSchedule, deltaSchedule].includes("@reboot")
+      ? [`@reboot ${options.serviceUser} ${command} --scheduled --reboot`]
+      : []),
     "",
   ].join("\n");
   const changes: string[] = [];

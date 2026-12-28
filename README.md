@@ -42,9 +42,12 @@ and integration API key ready. The VM needs network access to the ERP, Skody, an
    sudo ./adapter-skody-setup-linux-x64 --instance tenant-a --apply
    ```
 
-Setup prompts for missing settings, installs Docker/Compose and cron, and checks
-ERP and Skody access before enabling the schedules. Look for **Runner health check
-passed** and **Setup complete**. Installation does not start a snapshot.
+Setup prompts for missing settings, installs Docker/Compose and cron, and enables
+the instance's schedules. The final step checks ERP and Skody access. Look for
+**Setup complete** and **Runner health check passed**. A failed final check reports
+**COMPLETE WITH WARNINGS** and exits successfully; the installation and schedules
+remain in place. Setup does not launch a snapshot directly; scheduled runs can
+start once enabled.
 
 ## Named instances
 
@@ -71,7 +74,7 @@ Instance `tenant-a` owns these resources:
 | ERP connection and facility timezone | `config/adapter.config.json`            |
 | Skody integration key                | `secrets/skody-api-key`                 |
 | Logs and snapshot artifacts          | `data/`                                 |
-| Overlap lock                         | `run.lock`                              |
+| Runner execution lock                | `data/runner.lock` (owned by the image) |
 | Schedule settings                    | `schedule.json`                         |
 | Cron dispatch                        | `/etc/cron.d/skody-adapter-tenant-a`    |
 
@@ -105,9 +108,12 @@ Passing conflicting replacement settings stops setup instead of overwriting them
 
 Inspection reads private files as root and reports pending changes. Only `--apply`
 installs packages, enables Docker/cron, creates the account and files, verifies the
-image, and runs the runner's health check. The check validates configuration,
-storage, ERP access and Skody access without extracting or publishing a snapshot.
-Setup enables this instance's schedules only after the check passes.
+image, and installs the instance's schedules. It then runs the final health check,
+which validates configuration, storage, ERP access and Skody access without
+extracting or publishing a snapshot. A failed or timed-out check is a warning,
+with exit code 0; local installation failures still exit nonzero. Scheduled runs
+remain enabled and can retry when external services recover. Correct any reported
+configuration or access problems and rerun setup to check again.
 
 Every invocation prints the Git SHA and commit date (except quiet scheduled checks).
 Numbered phases and a colored summary show all managed files, permission problems,
@@ -117,13 +123,15 @@ customer connection settings automatically.
 
 ## Scheduling and manual runs
 
-The default snapshot schedule is `0 1 * * *` (01:00 daily). Delta invocations default
-to `5,25,45 * * * *`. Both use the selected instance's facility timezone; setup
-never changes the host timezone. Configure schedules independently:
+The default snapshot window is `* 1-2 * * *`: 01:00 inclusive to 03:00 exclusive.
+Existing snapshots are refreshed in this window once they are at least 24 hours old.
+If Skody has no active snapshot at all, the runner creates one immediately at any hour.
+Delta invocations default to `5,25,45 * * * *`. Both schedules use the selected instance's
+facility timezone; setup never changes the host timezone. Configure them independently:
 
 ```sh
 sudo ./adapter-skody-setup-linux-x64 --instance tenant-a --apply \
-  --snapshot-schedule "15 2 * * *" --delta-schedule "5,25,45 * * * *"
+  --snapshot-schedule "* 1-2 * * *" --delta-schedule "5,25,45 * * * *"
 ```
 
 Omitted schedules preserve installed timing; `--schedule` is an alias for
@@ -131,12 +139,29 @@ Omitted schedules preserve installed timing; `--schedule` is an alias for
 standard nicknames are supported. Syntax validation does not guarantee a date will
 exist (for example, February 31).
 
-The managed cron file wakes the launcher each minute. Before creating logs or
-contacting Docker or Skody, the launcher checks `schedule.json` in the facility's
-timezone. Times skipped by daylight-saving changes are skipped; a repeated local
-minute runs at most once. Missed runs while the host is down are not replayed.
-`@reboot` runs once per host boot. A due run that overlaps another run of the same
-instance is skipped. Different instances have independent locks.
+The managed cron file wakes the launcher once each minute. The launcher pulls the
+configured image (unless pull policy is `never`) and starts it with `--scheduled`.
+The image locks its data directory, reads the mounted `schedule.json`, evaluates both
+schedules in the facility's timezone, and tracks confirmed snapshots and delta minutes
+in persistent data. It uses its current clock after image pulling, and rechecks the
+window after reading the API. Failed refreshes retry within the window, then wait for
+the next window; missing-baseline bootstrap attempts can retry at any hour. A snapshot
+already running at 03:00 can finish. Full snapshots published by another integration
+count toward the same 24-hour freshness rule; deltas do not. Confirmed timestamps are
+cached locally until they reach 24 hours old. When both modes are due,
+the image runs only the snapshot. A failed snapshot does not fall through to delta,
+and the delta slot remains unclaimed.
+The launcher generates `instanceid-timestamp` before pulling the image, for example
+`tenant-a-2026-12-27T23-17-42Z`, and passes that same ID to the image.
+A one-time conversion to host-time cron entries would drift when daylight-saving
+offsets change. Times skipped by daylight-saving changes are skipped; a repeated local
+minute does not repeat a claimed delta. Snapshot freshness uses 24 elapsed hours,
+including across DST changes. Missed delta minutes are skipped. Explicit `@reboot`
+snapshot schedules still respect freshness; delta attempts run once per boot. A busy
+image skips that invocation and reevaluates on the next tick.
+Different instances have independent locks.
+Health checks run independently of the execution lock and can overlap snapshots.
+Manual commands bypass scheduling and freshness checks.
 
 Run a snapshot manually with the instance's wrapper:
 
@@ -158,6 +183,18 @@ terminal color support; `FORCE_COLOR=1` enables colors and `NO_COLOR=1` disables
 them. With sudo, place the variable after sudo, for example
 `sudo FORCE_COLOR=1 ./adapter-skody-setup-linux-x64 --instance tenant-a --apply`.
 Saved console logs and NDJSON remain plain. Logs live under `data/runs/<execution-id>/`.
+The launcher creates that directory exclusively before pulling the image and writes
+directly to `launcher.log`. An existing ID fails before Docker and leaves the earlier
+run untouched. Idle ticks and scheduled lock conflicts remove their own directory.
+Every execution keeps the runner's readable `console.log`, structured `diagnostics.ndjson`,
+and the launcher's captured pull/Compose output in `launcher.log`, including successful runs.
+The two console files stay local and expire with the run directory (seven days by default).
+The image writes execution logs and uploads them to Skody. The host keeps immediate
+reporting for image-pull and container-start failures under that same execution ID,
+including a bounded tail of startup output. These failures end the execution with a
+nonzero exit code. The container returns `76` for idle and `77` for a failure whose
+diagnostics it saved. The launcher maps these to `0` and `1` respectively, without
+an additional host report. Successful runs return `0` and retain their directory.
 
 ## Images, updates and host requirements
 
@@ -182,6 +219,10 @@ PROD `stable` changes through canonical's approved
 [release workflow](https://github.com/Skody-AI/canonical/blob/master/runner/README.release.md).
 Pin or roll back one instance by changing its image to a supplied `sha-<12>` tag.
 The next invocation pulls the selected image; running containers continue unchanged.
+
+Release order: deploy the API accepting string execution IDs, then promote the runner,
+then publish this installer. The image must support launcher-supplied IDs, `--scheduled`,
+and the `0`/`75`/`76`/`77` exit-code contract. Deploy the compatible runner before this installer.
 
 Use Ubuntu Server 24.04 LTS x64 with systemd. Keep the clock synchronized and ensure
 the VM starts automatically after a host reboot. Configure Hyper-V automatic startup

@@ -8,7 +8,6 @@ export interface LaunchOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   consoleFd: number;
-  lockFd?: number;
   output?: (chunk: string | Buffer, stream: "stdout" | "stderr") => void;
 }
 export type Launch = (args: string[], options: LaunchOptions) => Promise<number>;
@@ -72,7 +71,7 @@ export const launch: Launch = async (args, options) => {
     detached: true,
     quiet: true,
     nothrow: true,
-    stdio: ["ignore", "pipe", "pipe", options.lockFd ?? "ignore"],
+    stdio: ["ignore", "pipe", "pipe"],
     store: {
       stdout: streamingStore(consume("stdout")),
       stderr: streamingStore(consume("stderr")),

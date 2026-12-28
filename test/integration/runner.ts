@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { chalk } from "zx";
@@ -16,6 +16,8 @@ assert.equal(
   config.fixtureKey ?? "integration-fixture-key"
 );
 assert.equal(process.env.SKODY_URL, config.fixtureTenant ?? "https://fixture.invalid");
+const schedule = JSON.parse(await readFile("/run/skody/schedule.json", "utf8"));
+assert.equal(schedule.timezone, config.IANA_TIMEZONE);
 if (process.argv.length === 3 && process.argv[2] === "--check") {
   const control = JSON.parse(
     await readFile("/data/integration-control.json", "utf8").catch((error: NodeJS.ErrnoException) => {
@@ -29,18 +31,25 @@ if (process.argv.length === 3 && process.argv[2] === "--check") {
   console.log(chalk.blue(control.checkFails ? "Fixture health check failed." : "Fixture health check passed."));
   process.exit(control.checkFails ? 1 : 0);
 }
-assert.deepEqual(process.argv.slice(2), ["--mode", "snapshot"]);
+if (process.argv.includes("--scheduled")) {
+  assert.deepEqual(process.argv.slice(2), ["--scheduled"]);
+  // This fixture only distinguishes the test's disabled schedule from enabled ticks.
+  // The real image's IANA, DST, claims and dispatch logic are tested in canonical.
+  if (schedule.snapshotSchedule === "0 0 31 2 *") {
+    process.exit(76);
+  }
+} else assert.deepEqual(process.argv.slice(2), ["--mode", "snapshot"]);
 const id = process.env.RUNNER_EXECUTION_ID!;
-assert.match(id, /^[a-f0-9-]{36}$/);
+assert.match(id, /^[a-z][a-z0-9-]*-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\dZ$/);
 const directory = join("/data/runs", id);
-await mkdir(directory, { recursive: true, mode: 0o700 });
+assert.ok((await stat(directory)).isDirectory(), "the launcher creates the directory before starting Docker");
 const control = JSON.parse(await readFile("/data/integration-control.json", "utf8"));
 await writeFile("/data/integration-ready", id, { mode: 0o600 });
 while (JSON.parse(await readFile("/data/integration-control.json", "utf8")).wait) await pause(100);
 
 // Prove that this identity can remove files created by the launcher or old installs.
 for (const expired of control.remove ?? []) {
-  assert.match(expired, /^[a-f0-9-]{36}$/);
+  assert.match(expired, /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
   assert.notEqual(expired, id);
   await rm(join("/data/runs", expired), { recursive: true });
 }
@@ -57,9 +66,11 @@ await appendFile(
   JSON.stringify({
     timestamp: new Date().toISOString(),
     level: "info",
-    message: "Fixture completed",
-    metadata: { executionId: id, event: "execution.finished", exitCode: 0 },
+    message: control.runFails ? "Fixture failed" : "Fixture completed",
+    metadata: { executionId: id, event: "execution.finished", exitCode: control.runFails ? 1 : 0 },
   }) + "\n",
   { mode: 0o600 }
 );
 console.log(chalk.blue("Fixture container completed."));
+await writeFile(join(directory, "console.log"), "Fixture container completed.\n", { mode: 0o600 });
+process.exitCode = control.runFails ? 77 : 0;

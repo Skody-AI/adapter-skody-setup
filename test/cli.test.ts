@@ -34,7 +34,7 @@ test("help works away from a checkout without root or configuration", () => {
   assert.match(result.stdout, /--schedule/);
   assert.match(result.stdout, /--snapshot-schedule/);
   assert.match(result.stdout, /--delta-schedule/);
-  assert.match(result.stdout, /daily at 01:00/);
+  assert.match(result.stdout, /01:00–03:00/);
   assert.match(result.stdout, /every 20 minutes/);
   assert.match(result.stdout, /at :05\/:25\/:45/);
   assert.match(result.stdout, /public image needs no registry credentials/);

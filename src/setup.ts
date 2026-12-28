@@ -226,7 +226,10 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
   );
   const scheduleTimezone = timezone ?? "facility timezone pending";
   log(
-    `Target snapshot schedule: ${chalk.cyan(cron.snapshotSchedule)} (${chalk.cyan(scheduleTimezone)}), running as ${chalk.cyan(serviceUser)}.`
+    `Snapshot window: ${chalk.cyan(cron.snapshotSchedule)} (${chalk.cyan(scheduleTimezone)}), running as ${chalk.cyan(serviceUser)}.`
+  );
+  log(
+    `Refresh snapshots at least ${chalk.cyan("24 hours")} old within this window; create a missing active snapshot at any hour.`
   );
   log(
     `Delta schedule: ${chalk.cyan(cron.deltaSchedule)} (${chalk.cyan(scheduleTimezone)}); each invocation checks Skody's deltaEnabled flag.`
@@ -253,7 +256,7 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
         `Image pull${anonymousRegistry ? "" : " and registry authentication"} is checked only on ${chalk.cyan("--apply")} (${chalk.cyan(image)}).`
       );
     log(
-      `On ${chalk.cyan("--apply")}, the runner checks configuration, storage, ERP access, and Skody API access before enabling the schedule.`
+      `On ${chalk.cyan("--apply")}, setup installs and enables schedules, then checks configuration, storage, ERP access, and Skody API access. A failed final health check is a warning.`
     );
     log(`Inspection only; no changes made. Rerun with ${chalk.cyan("--apply")} to apply changes.`);
     return;
@@ -301,8 +304,6 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
     account,
     true
   );
-  // The deployment root stays installer-owned; the launcher only needs this existing lock file.
-  await installFile(join(directory, "run.lock"), "", 0o600, account);
   await installFile(
     join(directory, "config/adapter.config.json"),
     `${JSON.stringify(config, null, 2)}\n`,
@@ -342,14 +343,9 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
 
   if (policy === "always") {
     log(`Pulling image: ${chalk.cyan(image)} (timeout ${chalk.cyan("300s")})`);
-    // Share the launcher lock so setup cannot change its selected image between pull and run.
     await checked(
       serviceRun,
       [
-        "flock",
-        "--exclusive",
-        "--nonblock",
-        "run.lock",
         "timeout",
         "--kill-after=30s",
         "300s",
@@ -374,43 +370,7 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
     if (installed.code !== 0)
       throw new Error(`The image ${image} is not present locally. Build or load it, then rerun setup --apply.`);
   }
-  phase(6, "Check runner health");
-  log("Checking the runner container: configuration, storage, ERP access, and Skody API access.");
-  status.health = "failed";
-  await checked(
-    serviceRun,
-    [
-      "flock",
-      "--exclusive",
-      "--nonblock",
-      "run.lock",
-      "timeout",
-      "--kill-after=30s",
-      "90s",
-      "docker",
-      "compose",
-      "--project-name",
-      projectName,
-      "--env-file",
-      ".env",
-      "--file",
-      "compose.yaml",
-      "run",
-      "--rm",
-      "--no-deps",
-      "--pull",
-      "never",
-      "-T",
-      ...runnerColorArgs(),
-      "adapter",
-      "--check",
-    ],
-    { ...dockerOptions, inherit: true }
-  );
-  status.health = "passed";
-  log(chalk.green("Runner health check passed."));
-  // Enable future runs only after configuration, service access and the live runner check succeed.
-  phase(7, "Enable instance schedules");
+  phase(6, "Enable instance schedules");
   await installCron(cron, rootOwner);
   await checked(run, ["systemctl", "enable", "--now", "cron.service"], { inherit: true });
   log(chalk.green("Setup complete. Configuration and credentials are stored in private files."));
@@ -418,4 +378,46 @@ async function configureSetup(options: Options, dependencies: Dependencies, stat
   log(
     `Schedules enabled in ${chalk.cyan(cron.path)}: snapshot ${chalk.cyan(cron.snapshotSchedule)}; delta ${chalk.cyan(cron.deltaSchedule)} (${chalk.cyan(timezone)}).`
   );
+
+  // External availability must not leave a complete local installation unfinished.
+  phase(7, "Check runner health");
+  log("Checking the runner container: configuration, storage, ERP access, and Skody API access.");
+  status.health = "failed";
+  let result;
+  try {
+    result = await serviceRun(
+      [
+        "timeout",
+        "--kill-after=30s",
+        "90s",
+        "docker",
+        "compose",
+        "--project-name",
+        projectName,
+        "--env-file",
+        ".env",
+        "--file",
+        "compose.yaml",
+        "run",
+        "--rm",
+        "--no-deps",
+        "--pull",
+        "never",
+        "-T",
+        ...runnerColorArgs(),
+        "adapter",
+        "--check",
+      ],
+      { ...dockerOptions, inherit: true }
+    );
+  } catch {
+    log(chalk.yellow("Runner health check could not run. Check Docker access and retry."));
+    return;
+  }
+  if (result.code !== 0) {
+    log(`${chalk.yellow("Runner health check failed")} (exit ${chalk.cyan(result.code)}).`);
+    return;
+  }
+  status.health = "passed";
+  log(chalk.green("Runner health check passed."));
 }

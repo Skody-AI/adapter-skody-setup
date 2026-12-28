@@ -31,12 +31,12 @@ test("inspection is read-only; apply installs independent timezone-aware schedul
   await installCron(plan, f.options.owner);
   assert.match(
     await readFile(f.path, "utf8"),
-    /^\* \* \* \* \* skody-adapter-east .* run --instance east --mode snapshot --scheduled$/m
+    /^\* \* \* \* \* skody-adapter-east .* run --instance east --scheduled$/m
   );
   assert.deepEqual(JSON.parse(await readFile(plan.schedulePath, "utf8")), {
     version: 1,
     timezone: "America/New_York",
-    snapshotSchedule: "0 1 * * *",
+    snapshotSchedule: "* 1-2 * * *",
     deltaSchedule: "5,25,45 * * * *",
   });
   assert.deepEqual((await inspectCron(f.options)).changes, []);
@@ -72,8 +72,8 @@ test("timing is retained independently and explicit changes affect only the sele
 test("reboot schedules use reboot dispatch and regular schedules use minute dispatch", async (t) => {
   const f = await fixture(t);
   const plan = await inspectCron({ ...f.options, snapshotSchedule: "@reboot" });
-  assert.match(plan.contents, /^@reboot .* --mode snapshot --scheduled --reboot$/m);
-  assert.match(plan.contents, /^\* \* \* \* \* .* --mode delta --scheduled$/m);
+  assert.match(plan.contents, /^@reboot .* --scheduled --reboot$/m);
+  assert.match(plan.contents, /^\* \* \* \* \* .* --scheduled$/m);
 });
 
 test("invalid schedules and conflicting aliases fail before any writes", async (t) => {

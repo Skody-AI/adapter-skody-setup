@@ -1,5 +1,4 @@
 # Setup manages /etc/cron.d/{{SERVICE_USER}} for this instance.
 # Configure timing with --snapshot-schedule and --delta-schedule; schedule.json stores it.
-# Every-minute checks evaluate each schedule in the facility timezone without changing the host.
-* * * * * {{SERVICE_USER}} {{DIRECTORY}}/adapter-skody-setup run --instance {{INSTANCE}} --mode snapshot --scheduled
-* * * * * {{SERVICE_USER}} {{DIRECTORY}}/adapter-skody-setup run --instance {{INSTANCE}} --mode delta --scheduled
+# One minute tick starts the image, which evaluates both schedules in the facility timezone.
+* * * * * {{SERVICE_USER}} {{DIRECTORY}}/adapter-skody-setup run --instance {{INSTANCE}} --scheduled

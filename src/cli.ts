@@ -32,7 +32,7 @@ is reused; --apply prompts for missing settings and secrets.
   --skody-url <url>      Skody tenant base URL (with https://)
   --image <reference>    Supplied ACR image (default: canonical/runner:stable in Skody ACR)
   --pull-policy <value>  always (default), or never for local build/load workflows
-  --snapshot-schedule <cron>       Snapshot schedule (default: daily at 01:00, facility timezone)
+  --snapshot-schedule <cron>       Snapshot window (default: 01:00–03:00, facility timezone)
   --delta-schedule <cron>          Delta invocation schedule (default: every 20 minutes, at :05/:25/:45)
   --schedule <cron>                Compatibility alias for --snapshot-schedule
   --registry-username <name>       Optional username for a private registry
@@ -45,11 +45,11 @@ prompts or package installation. Delta invocations check Skody and skip while de
 Each instance lives in /opt/skody-adapter/instances/NAME with its own account, credentials, data and schedules.
 Schedules use the facility's IANA_TIMEZONE without changing the host timezone.
 
-With --apply, setup verifies the image and runs its health check for configuration, storage, ERP access, and Skody API access.
+With --apply, setup completes installation and scheduling, then runs the final health check for configuration, storage, ERP access, and Skody API access.
 The default public image needs no registry credentials.
 It preserves configuration and
 run data, and stops with upgrade instructions if launcher templates are outdated.
-It installs the cron schedule after setup checks succeed; it does not run a snapshot.
+It does not run a snapshot directly. A failed final health check is a warning; setup exits successfully and schedules remain enabled.
 Existing timing is preserved unless explicitly changed. Both cron entries are enabled;
 the server controls whether delta execution is allowed.
 Mapping is bundled in the image.

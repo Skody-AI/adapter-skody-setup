@@ -31,7 +31,7 @@ test("zx preserves literal arguments and confines Docker commands to the local d
   assert.equal(input.stdout, "literal secret $(never-execute)\n");
   const policy = await run(["printenv", "RUNNER_PULL_POLICY"], { env: { RUNNER_PULL_POLICY: "never" } });
   assert.equal(policy.code, 1);
-  for (const name of ["RUNNER_UID", "RUNNER_GID"]) {
+  for (const name of ["RUNNER_UID", "RUNNER_GID", "RUNNER_EXECUTION_ID", "RUNNER_HOST_BOOT_ID"]) {
     const identity = await run(["printenv", name], { env: { [name]: "0" } });
     assert.equal(identity.code, 1);
   }

@@ -59,7 +59,6 @@ export async function printSetupSummary(options: {
       validate: parseConfig,
     },
     { path: "secrets/skody-api-key", mode: 0o600, purpose: "Edit to replace the integration key", validate: apiKey },
-    { path: "run.lock", mode: 0o600, purpose: "Shared setup and launcher lock" },
     {
       path: ".docker/config.json",
       mode: 0o600,
@@ -70,8 +69,15 @@ export async function printSetupSummary(options: {
   ].map((entry) => ({ ...entry, path: join(directory, entry.path) }));
   entries.push({ path: cronPath, mode: 0o644, purpose: "Active snapshot and delta schedules" });
 
-  const outcome = status.outcome.toUpperCase();
-  const color = status.outcome === "failed" ? chalk.red : status.outcome === "complete" ? chalk.green : chalk.cyan;
+  const healthWarning = status.outcome === "complete" && status.health === "failed";
+  const outcome = healthWarning ? "COMPLETE WITH WARNINGS" : status.outcome.toUpperCase();
+  const color = healthWarning
+    ? chalk.yellow
+    : status.outcome === "failed"
+      ? chalk.red
+      : status.outcome === "complete"
+        ? chalk.green
+        : chalk.cyan;
   log("");
   log(chalk.bold(`Setup summary: ${color(outcome)}`));
   if (status.outcome === "failed" && status.phase) log(`Stopped during: ${chalk.red(status.phase)}`);
@@ -135,6 +141,12 @@ export async function printSetupSummary(options: {
   }
   const healthColor = status.health === "passed" ? chalk.green : status.health === "failed" ? chalk.red : chalk.yellow;
   log(`Runner health check: ${healthColor(status.health.toUpperCase())}`);
+  if (healthWarning)
+    log(
+      chalk.yellow(
+        "Installation is complete and schedules are enabled. Review the health-check output, correct configuration or restore access, then rerun setup to check again."
+      )
+    );
   if (status.health === "not run")
     log(
       `Run setup with ${chalk.cyan(applyCommand)} after correcting any reported issues to check ERP and Skody access.`

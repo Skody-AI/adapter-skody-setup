@@ -1,15 +1,16 @@
-import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { mkdir, open, readFile, type FileHandle } from "node:fs/promises";
+import { mkdir, open, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseEnv } from "node:util";
-import { pullPolicy } from "./config.ts";
 import { preflightDirectory } from "./files.ts";
 import { instanceSettings } from "./instances.ts";
-import { claimScheduledRun, dueRun } from "./schedule.ts";
 import { launch, type Launch } from "./launcher-process.ts";
 import { LauncherDiagnostics } from "./launcher-diagnostics.ts";
 import { runnerColorArgs } from "./console-color.ts";
+
+// Stable container protocol: keep these values aligned with the runner image.
+const RUNNER_BUSY = 75;
+const RUNNER_IDLE = 76;
+const RUNNER_FAILED = 77;
 
 interface Dependencies {
   instance: string;
@@ -33,24 +34,18 @@ export async function runAdapter(dependencies: Dependencies): Promise<number> {
   }
   const directory = resolve(dependencies.directory ?? instance.directory);
   const execute = dependencies.launch ?? launch;
-  const mode = dependencies.mode ?? "snapshot";
-  const label = mode === "delta" ? "Delta" : "Snapshot";
+  const mode = dependencies.mode ?? (dependencies.scheduled ? undefined : "snapshot");
   await preflightDirectory(directory);
   if (dependencies.reboot && !dependencies.scheduled) throw new Error("--reboot requires --scheduled.");
-  if (dependencies.scheduled && mode !== "snapshot" && mode !== "delta")
-    throw new Error("--mode must be snapshot or delta.");
-  const scheduled = dependencies.scheduled
-    ? await dueRun(directory, mode as "snapshot" | "delta", dependencies.now ?? new Date(), dependencies.reboot)
-    : undefined;
-  if (dependencies.scheduled && !scheduled) return 0;
-  const executionId = randomUUID();
-  const startTime = new Date().toISOString();
+  const startTime = (dependencies.now ?? new Date()).toISOString();
+  const executionId = `${instance.name}-${startTime.replace(/\.\d{3}Z$/, "Z").replaceAll(":", "-")}`;
   const data = join(directory, "data");
-  const runs = join(data, "runs");
-  const runDirectory = join(runs, executionId);
-  await mkdir(runDirectory, { recursive: true, mode: 0o700 });
-  const consoleFile = await open(join(runDirectory, "console.log"), "ax+", 0o600);
-  let lock: FileHandle | undefined;
+  const runDirectory = join(data, "runs", executionId);
+  await mkdir(join(data, "runs"), { recursive: true, mode: 0o700 });
+  // Exclusive creation: this invocation must never reuse or delete another run's directory.
+  await mkdir(runDirectory, { mode: 0o700 });
+  const consoleFile = await open(join(runDirectory, "launcher.log"), "ax+", 0o600);
+  let idle = false;
   let env: NodeJS.ProcessEnv = Object.fromEntries(
     Object.entries(dependencies.env ?? process.env).filter(([, value]) => value !== undefined)
   );
@@ -76,41 +71,19 @@ export async function runAdapter(dependencies: Dependencies): Promise<number> {
       ...parseEnv(await readFile(join(directory, ".env"), "utf8")),
       DOCKER_CONFIG: join(directory, ".docker"),
       RUNNER_EXECUTION_ID: executionId,
+      RUNNER_HOST_BOOT_ID: (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim(),
       // Keep container file ownership aligned with this process, including manual runs.
       RUNNER_UID: String(process.getuid!()),
       RUNNER_GID: String(process.getgid!()),
     };
-    if (mode !== "snapshot" && mode !== "delta") {
+    if (mode !== undefined && mode !== "snapshot" && mode !== "delta") {
       await diagnostics.report("execution.finished", 2, "--mode must be snapshot or delta.", "arguments");
       return 2;
     }
-    step = "launcher-lock";
-    lock = await open(
-      join(directory, "run.lock"),
-      constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW,
-      0o600
-    );
-    const options = { cwd: directory, env, consoleFd: consoleFile.fd, lockFd: lock.fd };
-    // flock locks the inherited open-file description; this process keeps it open across pull/run.
-    const lockCode = await execute(["flock", "--exclusive", "--nonblock", "--conflict-exit-code", "75", "3"], options);
-    if (lockCode !== 0) {
-      await diagnostics.report(
-        lockCode === 75 ? "execution.skipped" : "execution.finished",
-        lockCode,
-        lockCode === 75
-          ? "Another adapter execution is running; skipping this invocation."
-          : "Cannot acquire the adapter launcher lock.",
-        step
-      );
-      return lockCode;
-    }
-    if (scheduled && !(await claimScheduledRun(scheduled))) return 0;
-
+    const options = { cwd: directory, env, consoleFd: consoleFile.fd };
     step = "image-pull";
-    let policy;
-    try {
-      policy = pullPolicy(env.RUNNER_PULL_POLICY ?? "always");
-    } catch {
+    const policy = env.RUNNER_PULL_POLICY ?? "always";
+    if (policy !== "always" && policy !== "never") {
       await diagnostics.report("execution.finished", 2, "RUNNER_PULL_POLICY must be always or never.", step);
       return 2;
     }
@@ -130,7 +103,7 @@ export async function runAdapter(dependencies: Dependencies): Promise<number> {
         options
       );
       if (code !== 0) {
-        await diagnostics.report("execution.finished", code, `${label} image pull failed.`, step);
+        await diagnostics.report("execution.finished", code, "Adapter image pull failed.", step);
         return code;
       }
     }
@@ -146,36 +119,40 @@ export async function runAdapter(dependencies: Dependencies): Promise<number> {
         "-T",
         ...runnerColorArgs(env),
         "adapter",
-        "--mode",
-        mode,
+        ...(mode ? ["--mode", mode] : []),
+        ...(dependencies.scheduled ? ["--scheduled"] : []),
+        ...(dependencies.reboot ? ["--reboot"] : []),
       ],
       options
     );
-    if (code === 0) {
-      await diagnostics.report("launcher.finished", 0, `${label} launcher completed.`, step);
-      return 0;
+    switch (code) {
+      case 0:
+        return 0;
+      case RUNNER_FAILED:
+        return 1; // The image saved terminal diagnostics and attempted its own upload.
+      case RUNNER_IDLE:
+        idle = true;
+        return 0;
+      case RUNNER_BUSY:
+        if (dependencies.scheduled) {
+          idle = true;
+          return 0;
+        }
     }
-    if (await diagnostics.finished()) return code;
     await diagnostics.report(
-      code === 75 ? "execution.skipped" : "launcher.error",
+      code === RUNNER_BUSY ? "execution.skipped" : "execution.finished",
       code,
-      code === 75
+      code === RUNNER_BUSY
         ? "Another container holds the adapter data lock; skipping this invocation."
-        : `${label} launcher failed; see captured startup output.`,
-      code === 75 ? "container-lock" : step
+        : "Adapter stopped before recording its result; see captured startup output.",
+      code === RUNNER_BUSY ? "container-lock" : step
     );
     return code;
   } catch (error) {
-    await diagnostics.report(
-      step === "docker" ? "launcher.error" : "execution.finished",
-      1,
-      `${label} launcher failed.`,
-      step,
-      error
-    );
+    await diagnostics.report("execution.finished", 1, "Adapter launcher failed.", step, error);
     return 1;
   } finally {
-    await lock?.close();
     await consoleFile.close();
+    if (idle) await rm(runDirectory, { recursive: true });
   }
 }
